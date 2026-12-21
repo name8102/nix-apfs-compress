@@ -1,0 +1,777 @@
+--- /dev/null
++++ b/src/libstore/apfs-nar.hh
+@@ -0,0 +1,200 @@
++#pragma once
++#ifdef __APPLE__
++#include "nix/util/error.hh"
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <compression.h>
++#include "apfs-pool.hh"
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <set>
++#include <stdexcept>
++#include <string_view>
++#include <sys/mount.h>
++#include <sys/stat.h>
++#include <sys/xattr.h>
++#include <system_error>
++#include <vector>
++
++namespace nix::apfsNar {
++
++// A single TLS slot defined in libutil and shared with libstore. Only the
++// synchronous NAR restore and its metadata pass can use this import's inodes.
++struct Session;
++Session *& current();
++
++inline void check(int rc, const char *what)
++{
++    if (rc < 0) throw SysError("%s", what);
++}
++
++struct Session {
++    Session *previous;
++    std::set<std::pair<dev_t, ino_t>> written;
++    uint64_t logical = 0, payload = 0, index = 0, blocks = 0;
++    BatchPool pool;
++    bool encoding = true;
++
++    Session() : previous(current())
++    {
++        auto val = std::getenv("NIX_APFS_NAR");
++        current() = val && std::string_view(val) == "1" ? this : nullptr;
++    }
++    Session(const Session &) = delete;
++    Session & operator=(const Session &) = delete;
++    ~Session()
++    {
++        current() = previous;
++    }
++    void report() const
++    {
++        if (std::getenv("NIX_APFS_NAR_STATS"))
++            std::fprintf(stderr,
++                "APFS_NAR files=%zu logical=%llu payload=%llu index=%llu blocks=%llu\n",
++                written.size(), (unsigned long long) logical, (unsigned long long) payload,
++                (unsigned long long) index, (unsigned long long) blocks);
++    }
++};
++
++inline bool preserve(const char *path)
++{
++    auto *s = current();
++    if (!s || s->written.empty()) return false;
++    struct stat st{};
++    check(::lstat(path, &st), "stat restored file");
++    if (!S_ISREG(st.st_mode) || !s->written.count({st.st_dev, st.st_ino})) return false;
++    if (st.st_flags != UF_COMPRESSED || st.st_nlink != 1)
++        throw Error("unexpected flags/links on APFS NAR output");
++    return true;
++}
++
++class Writer {
++    static constexpr size_t chunk = 65536;
++    int fd;
++    Session &session;
++    const uint64_t size;
++    uint64_t remaining;
++    size_t used = 0;
++    static constexpr size_t maxWidth = 8;
++    static size_t batchWidth(uint64_t length)
++    {
++        size_t width = maxWidth;
++        if (auto value = std::getenv("NIX_APFS_NAR_WIDTH")) {
++            if (value[0] < '1' || value[0] > '8' || value[1])
++                throw Error("NIX_APFS_NAR_WIDTH must be 1..8");
++            width = static_cast<size_t>(value[0] - '0');
++        }
++        return std::min(width, static_cast<size_t>((length + chunk - 1) / chunk));
++    }
++
++    const size_t width;
++    const size_t scratchBytes;
++    std::unique_ptr<unsigned char[]> input, output, scratch;
++    std::array<size_t, maxWidth> lengths{};
++    std::vector<uint32_t> offsets;
++
++    // No exception, allocation, fd access or TLS lookup on encoder threads.
++    static void encode(void *context, size_t i) noexcept
++    {
++        auto &w = *static_cast<Writer *>(context);
++        w.lengths[i] = compression_encode_buffer(
++            w.output.get() + i * chunk * 2, chunk * 2,
++            w.input.get() + i * chunk, std::min(chunk, w.used - i * chunk),
++            w.scratch.get() + i * w.scratchBytes, COMPRESSION_LZFSE);
++    }
++
++    void emit()
++    {
++        const size_t count = (used + chunk - 1) / chunk;
++        if (count == 1) encode(this, 0);
++        else session.pool.apply(count, this, encode);
++
++        // BatchPool completes before return. Pack in order and submit one
++        // resource-fork write. The packed prefix cannot overlap a later slot.
++        const auto start = offsets.back();
++        size_t packed = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const auto n = lengths[i];
++            if (!n || n > UINT32_MAX - offsets.back())
++                throw Error("invalid APFS NAR block length");
++            if (i) std::memmove(output.get() + packed, output.get() + i * chunk * 2, n);
++            packed += n;
++            offsets.push_back(offsets.back() + static_cast<uint32_t>(n));
++        }
++        check(::fsetxattr(fd, "com.apple.ResourceFork", output.get(), packed,
++            start, 0), "write APFS NAR batch");
++        session.payload += packed;
++        session.blocks += count;
++        used = 0;
++    }
++
++public:
++    static std::unique_ptr<Writer> start(int fd, uint64_t size)
++    {
++        auto *s = current();
++        // Choose the representation before consuming any bytes. Even a worst
++        // case 2x expansion must fit the type-12 32-bit offset table.
++        if (!s || !s->encoding || size < 16384 || size > 0x7ff00000ULL) return {};
++        struct statfs fs{};
++        check(::fstatfs(fd,&fs), "APFS NAR volume");
++        if (std::strcmp(fs.f_fstypename,"apfs")) return {};
++        return std::make_unique<Writer>(fd,*s,size);
++    }
++
++    Writer(int file, Session &s, uint64_t length)
++        : fd(file), session(s), size(length), remaining(length),
++          width(batchWidth(length)),
++          scratchBytes((compression_encode_scratch_buffer_size(COMPRESSION_LZFSE) + 63) & ~size_t(63)),
++          input(new unsigned char[width * chunk]),
++          output(new unsigned char[width * chunk * 2]),
++          scratch(new unsigned char[width * scratchBytes])
++    {
++        auto entries = 1 + (size+chunk-1)/chunk;
++        offsets.reserve(entries);
++        offsets.push_back(static_cast<uint32_t>(entries*4));
++    }
++
++    void append(std::string_view data)
++    {
++        if (data.size() > remaining) throw Error("excess NAR contents");
++        remaining -= data.size();
++        while (!data.empty()) {
++            size_t n = std::min(width*chunk-used,data.size());
++            std::memcpy(input.get()+used,data.data(),n);
++            used += n;
++            data.remove_prefix(n);
++            if (used == width*chunk) emit();
++        }
++    }
++
++    void finish()
++    {
++        if (remaining) throw Error("short NAR contents");
++        if (used) emit();
++        // All supported macOS architectures are little endian. Publish the
++        // compressed flag last, after both the offset table and header exist.
++        const auto bytes = offsets.size()*sizeof(uint32_t);
++        if (offsets.front()!=bytes) throw Error("APFS NAR index mismatch");
++        check(::fsetxattr(fd,"com.apple.ResourceFork",offsets.data(),bytes,0,0),
++            "write APFS NAR index");
++        struct Header { uint32_t magic, type; uint64_t length; };
++        static_assert(sizeof(Header)==16);
++        Header h{0x636d7066,12,size};
++        check(::fsetxattr(fd,"com.apple.decmpfs",&h,sizeof(h),0,XATTR_CREATE),
++            "write APFS NAR header");
++        struct stat st{};
++        check(::fstat(fd,&st),"stat APFS NAR output");
++        if (!S_ISREG(st.st_mode) || st.st_size || st.st_nlink!=1 || st.st_flags)
++            throw Error("unexpected APFS NAR output");
++        check(::fchflags(fd,UF_COMPRESSED),"activate APFS NAR");
++        session.written.emplace(st.st_dev, st.st_ino);
++        session.index += bytes+sizeof(h);
++        session.logical += size;
++    }
++};
++}
++#endif
+--- /dev/null
++++ b/src/libstore/apfs-restore.hh
+@@ -0,0 +1,124 @@
++#pragma once
++#ifdef __APPLE__
++#include "apfs-nar.hh"
++#include "nix/store/posix-fs-canonicalise.hh"
++#include "nix/store/pathlocks.hh"
++#include "nix/util/file-system.hh"
++#include "nix/util/archive.hh"
++#include <stdio.h>
++#include "nix/util/hash.hh"
++
++namespace nix::apfsNar {
++
++// The adapter only exists for a Store NAR import. Keep upstream's parsing,
++// case handling, exclusive file creation and dirfd-based path confinement.
++struct File final : CreateRegularFileSink
++{
++    CreateRegularFileSink & plain;
++    std::unique_ptr<Writer> writer;
++    ~File() override;
++    explicit File(CreateRegularFileSink & plain) : plain(plain) {}
++
++    void isExecutable() override { plain.isExecutable(); }
++    void preallocateContents(uint64_t size) override
++    {
++        auto * out = dynamic_cast<FdSink *>(&plain);
++        if (!out) throw Error("unexpected Nix restore sink");
++        writer = Writer::start(out->fd, size);
++        if (!writer) plain.preallocateContents(size);
++    }
++    void operator()(std::string_view data) override
++    {
++        if (writer) writer->append(data);
++        else plain(data);
++    }
++};
++
++struct Tree final : FileSystemObjectSink
++{
++    FileSystemObjectSink & sink;
++    ~Tree() override;
++    explicit Tree(FileSystemObjectSink & sink) : sink(sink) {}
++
++    void createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func) override
++    {
++        sink.createRegularFile(path, [&](CreateRegularFileSink & plain) {
++            File file(plain);
++            func(file);
++            if (file.writer) file.writer->finish();
++        });
++    }
++    void createDirectory(const CanonPath & path) override { sink.createDirectory(path); }
++    void createDirectory(const CanonPath & path, DirectoryCreatedCallback func) override
++    {
++        sink.createDirectory(path, [&](FileSystemObjectSink & child, const CanonPath & rel) {
++            Tree tree(child);
++            func(tree, rel);
++        });
++    }
++    void createSymlink(const CanonPath & path, const std::string & target) override
++    {
++        sink.createSymlink(path, target);
++    }
++};
++
++inline void restore(const std::filesystem::path & path, Source & source, bool sync)
++{
++    RestoreSink sink{sync};
++    sink.dstPath = path;
++    Tree tree(sink);
++    parseDump(tree, source);
++    current()->encoding = false;
++}
++
++// Swap only after the NAR, CA and metadata checks. The target is a
++// registered path protected by Nix's output lock and temporary GC root.
++inline bool swapRepair(const std::filesystem::path & stage, const std::filesystem::path & target,
++    CanonicalizePathMetadataOptions options)
++{
++    if (!current() || current()->written.empty()) return false;
++    struct stat prior{}, fresh{};
++    if (::lstat(target.c_str(), &prior) < 0) {
++        if (errno == ENOENT) return false;
++        throw SysError("checking APFS repair target %s", PathFmt(target));
++    }
++    check(::lstat(stage.c_str(), &fresh), "stat APFS repair stage");
++    // Missing or structurally invalid targets need Nix's ordinary replacement.
++    if ((prior.st_mode & S_IFMT) != (fresh.st_mode & S_IFMT)) return false;
++    canonicalisePathMetaData(stage, options);
++    if (!S_ISDIR(prior.st_mode)) {
++        check(::renamex_np(stage.c_str(), target.c_str(), RENAME_SWAP), "swapping APFS file repair");
++        return true;
++    }
++    // Darwin requires write access to BOTH directories for a cross-parent
++    // swap. Move the private, verified directory beside its target first.
++    // Hold GC's usual inode locks on both sides: after the exchange the
++    // outgoing tree inherits the tmp- name. Never chmod the live tree.
++    auto from = openDirectory(stage, FinalSymlink::DontFollow);
++    auto to = openDirectory(target, FinalSymlink::DontFollow);
++    if (!from || !to || !lockFile(from.get(), ltWrite, false) || !lockFile(to.get(), ltWrite, false))
++        throw Error("cannot lock directories for APFS repair of %s", PathFmt(target));
++    auto sibling = stage.parent_path();
++    sibling += "-apfs";
++    check(::fchmod(from.get(), 0700), "preparing APFS repair directory");
++    check(::renamex_np(stage.c_str(), sibling.c_str(), RENAME_EXCL), "staging APFS repair directory");
++    AutoDelete cleanup(sibling);
++    check(::fchmod(from.get(), 0555), "setting APFS repair directory permissions");
++    check(::renamex_np(sibling.c_str(), target.c_str(), RENAME_SWAP), "swapping APFS directory repair");
++    return true;
++}
++
++inline void verify(const std::filesystem::path & path, const Hash & expected, uint64_t size)
++{
++    auto * session = current();
++    if (!session || session->written.empty()) return;
++    HashSink hash{expected.algo};
++    dumpPath(path, hash);
++    auto result = hash.finish();
++    if (result.hash != expected || result.numBytesDigested != size)
++        throw Error("APFS readback did not match expected NAR for %s", PathFmt(path));
++    session->report();
++}
++
++}
++#endif
+--- /dev/null
++++ b/src/libstore/apfs-output.hh
+@@ -0,0 +1,117 @@
++#pragma once
++#ifdef __APPLE__
++#include "apfs-restore.hh"
++#include "nix/util/file-system.hh"
++#include "nix/util/signals.hh"
++#include <fcntl.h>
++#include <sys/acl.h>
++#include <unistd.h>
++
++namespace nix::apfsNar {
++
++// Only operate on the newly built, UID-checked output while the build still
++// holds its path locks. Keep hard links, sparse files and special metadata.
++inline bool eligible(const struct stat & st)
++{
++    return S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == ::geteuid()
++        && !st.st_flags && st.st_size >= 16384 && st.st_size <= 0x7ff00000LL
++        && st.st_blocks * 512 >= st.st_size;
++}
++
++inline bool hasExtraMetadata(int fd)
++{
++    // macOS may automatically assign its own provenance attribute to every
++    // file. Do not copy or synthesize it. Compare the two fds before rename.
++    constexpr char provenance[] = "com.apple.provenance";
++    char names[sizeof(provenance)]{};
++    auto n = ::flistxattr(fd, names, sizeof(names), 0);
++    if (n != 0 && (n != sizeof(provenance) || std::memcmp(names, provenance, sizeof(names)))) return true;
++    auto acl = ::acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
++    if (!acl) return errno != ENOENT;
++    acl_entry_t entry;
++    bool present = ::acl_get_entry(acl, ACL_FIRST_ENTRY, &entry) == 0;
++    ::acl_free(acl);
++    return present;
++}
++
++inline bool sameProvenance(int src, int dst)
++{
++    constexpr auto key = "com.apple.provenance";
++    std::array<char, 128> a{}, b{};
++    auto n = ::fgetxattr(src, key, a.data(), a.size(), 0, 0);
++    if (n < 0) return errno == ENOATTR;
++    return n == ::fgetxattr(dst, key, b.data(), b.size(), 0, 0)
++        && std::memcmp(a.data(), b.data(), static_cast<size_t>(n)) == 0;
++}
++
++inline void compressFile(const std::filesystem::path & path, int stage, const struct stat & prior)
++{
++    AutoCloseFD dir{::open(path.parent_path().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)};
++    if (!dir) throw SysError("opening APFS output directory");
++    const auto name = path.filename();
++    AutoCloseFD src{::openat(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)};
++    if (!src) throw SysError("opening APFS output file");
++    struct stat st{};
++    check(::fstat(src.get(), &st), "stat APFS input");
++    if (!eligible(st) || prior.st_ino != st.st_ino || prior.st_dev != st.st_dev)
++        throw Error("APFS build output changed during compression");
++    if (hasExtraMetadata(src.get())) return;
++
++    // The staging directory is a private, GC-locked directory on the store
++    // volume. No predictable temporary file is created in a builder's tree.
++    AutoCloseFD dst{::openat(stage, "compressed", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
++    if (!dst) throw SysError("creating APFS output file");
++    auto writer = sameProvenance(src.get(), dst.get()) ? Writer::start(dst.get(), st.st_size) : nullptr;
++    if (!writer) {
++        check(::unlinkat(stage, "compressed", 0), "removing unused APFS output");
++        return;
++    }
++    std::array<char, 65536> buffer;
++    while (true) {
++        checkInterrupt();
++        auto got = ::read(src.get(), buffer.data(), buffer.size());
++        if (got < 0 && errno == EINTR) continue;
++        if (got < 0) throw SysError("reading APFS build output");
++        if (!got) break;
++        writer->append({buffer.data(), static_cast<size_t>(got)});
++    }
++    writer->finish();
++    struct stat newSt{};
++    check(::fstat(dst.get(), &newSt), "stat compressed output");
++    if (newSt.st_gid != st.st_gid)
++        check(::fchown(dst.get(), st.st_uid, st.st_gid), "set APFS output group");
++    check(::fchmod(dst.get(), st.st_mode & 0777), "set APFS output mode");
++    dst.close();
++
++    struct stat now{}, parent{};
++    check(::fstatat(dir.get(), name.c_str(), &now, AT_SYMLINK_NOFOLLOW), "recheck APFS output");
++    if (st.st_dev != now.st_dev || st.st_ino != now.st_ino || !eligible(now)
++        || st.st_size != now.st_size || st.st_mtimespec.tv_sec != now.st_mtimespec.tv_sec
++        || st.st_mtimespec.tv_nsec != now.st_mtimespec.tv_nsec)
++        throw Error("APFS output changed before replacement");
++    check(::fstat(dir.get(), &parent), "stat APFS parent");
++    bool unlock = ::geteuid() && !(parent.st_mode & S_IWUSR);
++    if (unlock) check(::fchmod(dir.get(), (parent.st_mode & 0777) | S_IWUSR), "unlock APFS parent");
++    int rc = ::renameat(stage, "compressed", dir.get(), name.c_str());
++    int saved = errno;
++    if (unlock) check(::fchmod(dir.get(), parent.st_mode & 0777), "restore APFS parent mode");
++    if (rc < 0) throw SysError(saved, "replacing APFS build output");
++}
++
++template<class GetStage>
++void compressBuilt(const std::filesystem::path & path, GetStage & getStage)
++{
++    checkInterrupt();
++    struct stat st{};
++    check(::lstat(path.c_str(), &st), "stat APFS build output");
++    if (S_ISDIR(st.st_mode)) {
++        // Do not modify an APFS directory while enumerating it.
++        std::vector<std::filesystem::path> children;
++        for (const auto & entry : DirectoryIterator{path}) children.push_back(entry.path());
++        for (const auto & child : children) compressBuilt(child, getStage);
++    } else if (eligible(st)) {
++        compressFile(path, getStage(), st);
++    }
++}
++}
++#endif
+--- /dev/null
++++ b/src/libstore/apfs-pool.hh
+@@ -0,0 +1,82 @@
++#pragma once
++#include <condition_variable>
++#include <mutex>
++#include <system_error>
++#include <thread>
++#include <vector>
++
++namespace nix::apfsNar {
++
++// Each importing connection runs in a forked Darwin worker where libdispatch
++// cannot safely be used. Start helpers only inside this operation; never keep
++// a process-global thread pool, and never submit work across a fork.
++class BatchPool
++{
++    using Encode = void (*)(void *, size_t) noexcept;
++    std::mutex mutex;
++    std::condition_variable ready, done;
++    bool stopping = false;
++    void * target = nullptr;
++    Encode encode = nullptr;
++    size_t next = 0, end = 0, pending = 0;
++    std::vector<std::thread> workers;
++
++    void serve()
++    {
++        std::unique_lock lock(mutex);
++        for (;;) {
++            ready.wait(lock, [&] { return stopping || next < end; });
++            if (stopping) return;
++            auto i = next++;
++            auto fn = encode;
++            auto p = target;
++            lock.unlock();
++            fn(p, i);
++            lock.lock();
++            if (!--pending) done.notify_one();
++        }
++    }
++
++public:
++    ~BatchPool()
++    {
++        {
++            std::lock_guard lock(mutex);
++            stopping = true;
++        }
++        ready.notify_all();
++        for (auto & worker : workers) worker.join();
++    }
++
++    void apply(size_t count, void * context, Encode fn)
++    {
++        // The importing thread always encodes block 0. Under thread pressure
++        // the same representation is produced by fewer workers or inline.
++        while (workers.size() + 1 < count) {
++            try {
++                workers.emplace_back([this] { serve(); });
++            } catch (const std::system_error &) {
++                break;
++            }
++        }
++        if (workers.empty()) {
++            for (size_t i = 0; i < count; ++i) fn(context, i);
++            return;
++        }
++        {
++            std::lock_guard lock(mutex);
++            target = context;
++            encode = fn;
++            next = 1;
++            end = count;
++            pending = count - 1;
++        }
++        ready.notify_all();
++        fn(context, 0);
++        std::unique_lock lock(mutex);
++        done.wait(lock, [&] { return pending == 0; });
++        target = nullptr;
++        encode = nullptr;
++    }
++};
++}
+--- a/src/libstore/meson.build
++++ b/src/libstore/meson.build
+@@ -397,7 +397,7 @@
+   soversion : nix_soversion,
+   dependencies : deps_public + deps_private + deps_other,
+   include_directories : include_dirs,
+-  link_args : linker_export_flags,
++  link_args : linker_export_flags + (host_machine.system() == 'darwin' ? ['-lcompression'] : []),
+   prelink : true, # For C++ static initializers
+   install : true,
+   cpp_pch : do_pch ? [ 'pch/precompiled-headers.hh' ] : [],
+--- a/src/libstore/posix-fs-canonicalise.cc
++++ b/src/libstore/posix-fs-canonicalise.cc
+@@ -7,6 +7,8 @@
+ #if NIX_SUPPORT_ACL
+ #  include <sys/xattr.h>
+ #endif
++
++#include "apfs-nar.hh"
+ 
+ namespace nix {
+ 
+@@ -42,16 +44,6 @@
+     const std::filesystem::path & path, CanonicalizePathMetadataOptions options, InodesSeen & inodesSeen)
+ {
+     checkInterrupt();
+-
+-#ifdef __APPLE__
+-    /* Remove flags, in particular UF_IMMUTABLE which would prevent
+-       the file from being garbage-collected. FIXME: Use
+-       setattrlist() to remove other attributes as well. */
+-    if (lchflags(path.c_str(), 0)) {
+-        if (errno != ENOTSUP)
+-            throw SysError("clearing flags of path %1%", PathFmt(path));
+-    }
+-#endif
+ 
+     auto st = lstat(path);
+ 
+@@ -99,6 +91,16 @@
+     }
+ #endif
+ 
++#ifdef __APPLE__
++    // Do not clear UF_COMPRESSED on regular files: APFS may otherwise
++    // expose the empty data fork of an existing compressed clone.
++    const auto keep = S_ISREG(st.st_mode) ? st.st_flags & UF_COMPRESSED : 0U;
++    if (!apfsNar::preserve(path.c_str()) && st.st_flags != keep && lchflags(path.c_str(), keep)) {
++        if (errno != ENOTSUP)
++            throw SysError("clearing flags of path %1%", PathFmt(path));
++    }
++#endif
++
+     inodesSeen.insert(Inode(st.st_dev, st.st_ino));
+ 
+     canonicaliseTimestampAndPermissions(path, st);
+--- a/src/libstore/local-store.cc
++++ b/src/libstore/local-store.cc
+@@ -52,7 +52,19 @@
+ 
+ #include "store-config-private.hh"
+ 
++#include "apfs-restore.hh"
++
+ namespace nix {
++#ifdef __APPLE__
++apfsNar::File::~File() = default;
++apfsNar::Tree::~Tree() = default;
++
++apfsNar::Session *& apfsNar::current()
++{
++    static thread_local Session * slot = nullptr;
++    return slot;
++}
++#endif
+ 
+ void LocalStoreConfig::anchor() {}
+ 
+@@ -1078,7 +1090,13 @@
+ 
+                 TeeSource wrapperSource{source, hashSink};
+ 
+-                restorePath(tempPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
++#ifdef __APPLE__
++                apfsNar::Session apfsImport;
++                if (apfsNar::current())
++                    apfsNar::restore(tempPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
++                else
++#endif
++                    restorePath(tempPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
+ 
+                 auto hashResult = hashSink.finish();
+ 
+@@ -1096,6 +1114,9 @@
+                         info.narSize,
+                         hashResult.numBytesDigested);
+ 
++#ifdef __APPLE__
++                apfsNar::verify(tempPath, info.narHash, info.narSize);
++#endif
+                 if (info.ca) {
+                     auto & specified = *info.ca;
+                     auto actualHash = ({
+@@ -1134,11 +1155,14 @@
+                 /* Now that the content address / signed NAR contents is checked, we can move the path into place.
+                    TODO: We should use atomic exchange (RENAME_EXCHANGE and renamex_np with RENAME_SWAP) if possible. */
+ 
+-                /* Delete the path for good measure even if not repairing. */
+-                deletePath(realPath);
+-
+-                /* Move the temporary path we restored above. */
+-                moveFile(tempPath, realPath);
++#ifdef __APPLE__
++                if (!repair || !apfsNar::swapRepair(tempPath, realPath,
++                        {NIX_WHEN_SUPPORT_ACLS(config->getLocalSettings().ignoredAcls)}))
++#endif
++                {
++                    deletePath(realPath);
++                    moveFile(tempPath, realPath);
++                }
+ 
+                 /* Clean up the staging directory. */
+                 delTempDir.deletePath();
+@@ -1232,6 +1256,12 @@
+        wrong sort, and we need to rehash. */
+     bool inMemoryAndDontNeedRestore = inMemory && methodsMatch;
+ 
++#ifdef __APPLE__
++    apfsNar::Session apfsImport;
++    // Stage compressed additions privately and check before replacing a repair target.
++    bool apfsArchive = apfsNar::current() && dumpMethod == FileSerialisationMethod::NixArchive
++        && (!inMemory || dump.size() >= 16384);
++#endif
+     if (!inMemoryAndDontNeedRestore) {
+         /* Drain what we pulled so far, and then keep on pulling */
+         StringSource dumpSource{dump};
+@@ -1241,13 +1271,21 @@
+         delTempDir = std::make_unique<AutoDelete>(tempDir);
+         tempPath = tempDir / "x";
+ 
+-        restorePath(tempPath, bothSource, dumpMethod, localSettings.fsyncStorePaths);
++#ifdef __APPLE__
++        if (apfsArchive)
++            apfsNar::restore(tempPath, bothSource, localSettings.fsyncStorePaths);
++        else
++#endif
++            restorePath(tempPath, bothSource, dumpMethod, localSettings.fsyncStorePaths);
+ 
+         dumpBuffer.reset();
+         dump = {};
+     }
+ 
+     auto [dumpHash, size] = hashSink->finish();
++#ifdef __APPLE__
++    if (apfsArchive && !inMemoryAndDontNeedRestore) apfsNar::verify(tempPath, dumpHash, size);
++#endif
+ 
+     auto desc = ContentAddressWithReferences::fromParts(
+         hashMethod,
+@@ -1275,7 +1313,23 @@
+         /* The path may have been created by another process in the meantime, so check again. */
+         if (repair || !isValidPathUncached(dstPath)) {
+ 
+-            deletePath(realPath);
++#ifdef __APPLE__
++            // When Nix already has the entire NAR, wait for both validity
++            // checks before allocating storage or starting any encoders.
++            if (apfsArchive && inMemoryAndDontNeedRestore) {
++                StringSource dumpSource{dump};
++                std::tie(tempDir, tempDirFd) = createTempDirInStore();
++                delTempDir = std::make_unique<AutoDelete>(tempDir);
++                tempPath = tempDir / "x";
++                apfsNar::restore(tempPath, dumpSource, localSettings.fsyncStorePaths);
++                apfsNar::verify(tempPath, dumpHash, size);
++                inMemoryAndDontNeedRestore = false;
++            }
++            bool exchanged = repair && apfsArchive && apfsNar::swapRepair(tempPath, realPath,
++                {NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)});
++            if (!exchanged)
++#endif
++                deletePath(realPath);
+ 
+             autoGC();
+ 
+@@ -1295,7 +1349,10 @@
+                 }
+             } else {
+                 /* Move the temporary path we restored above. */
+-                moveFile(tempPath, realPath);
++#ifdef __APPLE__
++                if (!exchanged)
++#endif
++                    moveFile(tempPath, realPath);
+             }
+ 
+             /* For computing the nar hash. In recursive SHA-256 mode, this
+--- a/src/libstore/unix/build/derivation-builder.cc
++++ b/src/libstore/unix/build/derivation-builder.cc
+@@ -63,6 +63,7 @@
+ 
+ #ifdef __APPLE__
+ #  include "darwin-derivation-builder.hh"
++#  include "apfs-output.hh"
+ #endif
+ 
+ #if NIX_WITH_AWS_AUTH
+@@ -1478,6 +1479,25 @@
+             },
+             output->raw);
+ 
++#ifdef __APPLE__
++        // The builder has exited, UID validation and all output rewrites
++        // are complete, and newInfo describes the original logical bytes.
++        apfsNar::Session apfsOutput;
++        if (apfsNar::current() && buildMode != bmCheck) {
++            AutoCloseFD stageFd;
++            AutoDelete cleanup;
++            auto getStage = [&]() {
++                if (!stageFd) {
++                    auto [stage, fd] = store.createTempDirInStore();
++                    cleanup = AutoDelete(stage);
++                    stageFd = std::move(fd);
++                }
++                return stageFd.get();
++            };
++            apfsNar::compressBuilt(actualPath, getStage);
++            apfsOutput.encoding = false;
++        }
++#endif
+         /* FIXME: set proper permissions in restorePath() so
+             we don't have to do another traversal. */
+         canonicalisePathMetaData(
+@@ -1490,6 +1510,9 @@
+                 NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)},
+             inodesSeen);
+ 
++#ifdef __APPLE__
++        apfsNar::verify(actualPath, newInfo.narHash, newInfo.narSize);
++#endif
+         /* Calculate where we'll move the output files. In the checking case we
+            will leave leave them where they are, for now, rather than move to
+            their usual "final destination" */

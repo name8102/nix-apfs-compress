@@ -1,0 +1,6 @@
+{"width": 0, "logical": 8388612, "allocated": 8392704, "seconds": 0.07859279199328739, "cpu": 0.070528, "read": 16384, "write": 8486912, "logicalWrites": 8597504, "peak": 8028712}
+{"width": 8, "logical": 8388612, "allocated": 4251648, "seconds": 0.10132654100016225, "cpu": 0.141661, "read": 16384, "write": 4517888, "logicalWrites": 4735496, "peak": 14041664}
+{"width": 0, "logical": 67108868, "allocated": 67112960, "seconds": 0.16817804099991918, "cpu": 0.159602, "read": 24576, "write": 67207168, "logicalWrites": 67567616, "peak": 7979560}
+{"width": 8, "logical": 67108868, "allocated": 33992704, "seconds": 0.33608224999625236, "cpu": 0.699152, "read": 16384, "write": 35414016, "logicalWrites": 36786184, "peak": 14074408}
+{"width": 0, "logical": 268435460, "allocated": 268439552, "seconds": 0.4972742080135504, "cpu": 0.472498, "read": 225280, "write": 268533760, "logicalWrites": 269799424, "peak": 7946792}
+{"width": 8, "logical": 268435460, "allocated": 135970816, "seconds": 1.136959791998379, "cpu": 2.603817, "read": 16384, "write": 141344768, "logicalWrites": 145756168, "peak": 14074408}

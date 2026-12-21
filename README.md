@@ -1,12 +1,18 @@
 # lix-apfs
 
-Lix Store 的 macOS 原生增量压缩工具。用系统自带的 `ditto` 压缩副本，核对 NAR 哈希和元数据后用 APFS 原子交换。读文件、执行程序时由 macOS 负责解压。
+当前主线是 [macOS 上的 Nix 2.35.6 流式压缩](docs/nix35.md)。Nix daemon 接收 NAR 时分块编码，直接写入 APFS 的原生压缩表示。本地构建在注册前处理新输出。两条路径都会回读并校验逻辑内容，已有 Store 路径无需迁移。读取和执行由 macOS 透明解压。
+
+[上游源码补丁](patches/nix-2.35.6.patch) · [nixpkgs 构建](native/nix35.nix) · [nix-darwin 模块](native/darwin.nix) · [隔离验证](native/validate35.sh)
+
+## 旧版独立服务
+
+下面保留无需重编译 daemon 的独立工具说明。它用系统自带的 `ditto` 压缩副本，核对 NAR 哈希和元数据后用 APFS 原子交换。新 daemon 上线后建议停用这项定时任务，避免同一包经历两套处理流程。
 
 **v0.2.0 增加多用户系统服务。** 普通命令仍只能写用户私有的隔离 Store。只有单独安装、通过本机管理员认证的系统 LaunchDaemon 才能处理生产 Store。它只处理部署后首次出现的路径，不会回扫安装时的已有包。
 
-**实验性源码补丁** 见 [Lix 2.92.0 与 Nix 2.28.5 的 NAR 并行压缩与实测](docs/nar-parallel.md)。独立构建，默认关闭，与下方 launchd 服务分开。
+**实验性源码补丁** 见 [Lix 2.92.0 与 Nix 2.28.5 的 NAR 并行压缩与实测](docs/nar-parallel.md)。这两份旧补丁仅供对照。其并行编码依赖 libdispatch，在 macOS 上由 daemon 派生的工作进程中存在崩溃风险。2.35.6 使用独立的有界线程池。
 
-## 服务状态
+### 服务状态
 
 ```sh
 cd ~/Documents/Project/lix-apfs
@@ -16,7 +22,7 @@ cd ~/Documents/Project/lix-apfs
 
 这是按批次启动的系统任务，默认每 60 秒运行一次。空闲时进程会退出。检查上次退出码以及状态报告中的时间、起点和任务计数。详情见 [生产部署和停用](docs/production.md)。未安装时可以直接使用下面的隔离预览。
 
-## 快速试用
+### 快速试用
 
 在 Mac 项目目录运行。需要 Python 3.11+（系统服务固定使用已单独测试的 Apple CLT Python 3.9）、APFS 和已有 Lix，工具从 `/nix/var/nix/profiles/default/bin` 调用 `nix-store` 和 `nix-hash`。不需要第三方 Python 包。
 
@@ -31,7 +37,7 @@ python3 build.py
 
 `plan` 只读列出注册路径。这里的 nar_bytes 是序列化大小。预览时可传一个或多个完整 Store 路径，或传精确包名。短名相同时选 ID 最大的一项。程序会在 `/private/tmp` 创建独立 Store，将样本注册到其中，核对副本和原始登记的 NAR 哈希，压缩后执行 Lix 校验并清理。每行输出一个 JSON 对象。实际系统 Store 的可用空间不会因预览而增加。
 
-## 只处理新增路径
+### 只处理新增路径
 
 以下命令创建独立的用户级 Store。在第一个终端运行，保留输出的 ROOT 路径。
 
@@ -66,7 +72,7 @@ NIX_CONF_DIR="$ROOT" NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='build-users-group
 
 `watch` 用 kqueue 唤醒，默认 15 秒补查新增 ID，900 秒对账一次，识别保留 ID 但 inode 改变的修复。失败任务退避并让其他任务先运行。一次性运行返回 0 表示完成，75 表示有任务被延后，1 表示发生错误。交互式 run / watch / recover 命令要求提供私有隔离根，拒绝系统根和 root 身份。
 
-## 验证与代码
+### 验证与代码
 
 ```sh
 python3 -B -m unittest discover -v
