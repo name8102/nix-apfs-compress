@@ -53,6 +53,6 @@
 
 ## 下一阶段
 
-当前版本只允许用户私有 Store 写入。正式的多用户集成应首先在单独的测试卷上核对权限、ACL、扩展属性和跨用户目录可见性。lsof 只能看到调用者可见的进程，目录检测不能保证消除所有竞态。队列使用 Lix 2.92.0 的内部表和锁约定，升级后应重跑测试。当前构建不部署后台服务。
+v0.1 只允许用户私有 Store 写入。正式的多用户集成应首先在单独的测试卷上核对权限、ACL、扩展属性和跨用户目录可见性。lsof 只能看到调用者可见的进程，目录检测不能保证消除所有竞态。队列使用 Lix 2.92.0 的内部表和锁约定，升级后应重跑测试。v0.2 的系统服务另见 [部署记录](production.md)。
 
 参考 [Lix 2.92.0 路径锁](https://git.lix.systems/lix-project/lix/src/tag/2.92.0/lix/libstore/pathlocks.cc)、[GC](https://git.lix.systems/lix-project/lix/src/tag/2.92.0/lix/libstore/gc.cc) 和 [本地 Store](https://git.lix.systems/lix-project/lix/src/tag/2.92.0/lix/libstore/local-store.cc)。

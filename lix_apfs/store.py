@@ -43,7 +43,11 @@ class Item:
 
 def identity(path):
     s = path.lstat()
-    return [s.st_dev, s.st_ino, getattr(s, "st_birthtime_ns", 0)]
+    return [
+        s.st_dev,
+        s.st_ino,
+        getattr(s, "st_birthtime_ns", int(getattr(s, "st_birthtime", 0) * 1_000_000_000)),
+    ]
 
 
 def fingerprint(path):
@@ -51,7 +55,7 @@ def fingerprint(path):
     return [
         s.st_dev,
         s.st_ino,
-        getattr(s, "st_birthtime_ns", 0),
+        getattr(s, "st_birthtime_ns", int(getattr(s, "st_birthtime", 0) * 1_000_000_000)),
         s.st_ctime_ns,
         s.st_mtime_ns,
         s.st_mode,
@@ -87,6 +91,8 @@ def lock(path: Path, *, shared=False, path_lock=False):
 
 
 class Store:
+    system = False
+
     def __init__(self, root: Path):
         self.root = root.resolve(strict=True)
         self.dir = self.root / "nix/store"
@@ -100,7 +106,7 @@ class Store:
             raise Invalid("Not a local Lix store")
 
     def prepare(self):
-        # v0.1 runs transactions only on an isolated, user-owned store.
+        # Interactive commands always use a private, user-owned store.
         if self.root == Path("/") or os.geteuid() == 0:
             raise Invalid("System stores and root sessions are read-only in this build")
         if sys.platform != "darwin":
@@ -129,6 +135,9 @@ class Store:
                     args,
                 )
             ]
+
+    def authorize(self, item):
+        """Private stores have no system enrollment policy."""
 
     def lookup(self, name):
         result = self.query("path=?", ("/nix/store/" + name,))

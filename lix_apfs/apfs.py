@@ -140,12 +140,16 @@ class Tree:
     eligible: int = 0
 
 
-def scan(path: Path, *, source=False, min_file=4096):
+def scan(path: Path, *, source=False, min_file=4096, system=False):
     tree = Tree({})
     pending = [path]
     while pending:
         p = pending.pop()
         s = p.lstat()
+        if system:
+            from .permissions import validate_member
+
+            validate_member(p, s)
         mode = s.st_mode
         flags = getattr(s, "st_flags", 0)
         regular = stat.S_ISREG(mode)
@@ -173,16 +177,21 @@ def scan(path: Path, *, source=False, min_file=4096):
     return tree
 
 
-def restore_metadata(original, dst):
+def restore_metadata(original, dst, *, system=False):
     # clonefile can reset directory times. ditto can reset link times.
     for name, meta in original.meta.items():
         p = dst / name
         s = p.lstat()
         if s.st_mode != meta.mode:
             raise Invalid(f"mode changed: {name}")
+        # Only touch our private, never-published copy. Lix uses wheel and nixbld.
+        if system and (s.st_uid, s.st_gid) != (meta.uid, meta.gid):
+            if s.st_uid != 0 or meta.uid != 0:
+                raise Invalid("Unexpected staged owner")
+            os.chown(p, meta.uid, meta.gid, follow_symlinks=False)
         if s.st_mtime_ns != meta.mtime:
             os.utime(p, ns=(s.st_atime_ns, meta.mtime), follow_symlinks=False)
-    copied = scan(dst)
+    copied = scan(dst, system=system)
     if copied.meta != original.meta:
         raise Invalid("mode, uid, gid, mtime, size or tree changed")
     return copied
@@ -200,10 +209,10 @@ def verify_hash(p, expected, work, lease=None):
         raise Invalid(f"NAR mismatch: {p.name}")
 
 
-def prepare_copy(source, dest, work, tree, expected, lease=None):
+def prepare_copy(source, dest, work, tree, expected, lease=None, *, system=False):
     require_space(work, tree)
     verify_hash(source, expected, work, lease)
     ditto(source, dest, work, lease)
-    after = restore_metadata(tree, dest)
+    after = restore_metadata(tree, dest, system=system)
     verify_hash(dest, expected, work, lease)
     return after

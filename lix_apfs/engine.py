@@ -53,6 +53,7 @@ class Worker:
 
     @contextmanager
     def locked(self, item):
+        self.store.authorize(item)
         with self.store.locks(item):
             start = time.monotonic()
             try:
@@ -139,8 +140,11 @@ class Worker:
             raise Busy("source replaced or collected")
 
     def compress(self, item, stamp):
+        self.store.authorize(item)
         src = self.store.dir / item.name
-        source = apfs.scan(src, source=True, min_file=self.policy.min_file)
+        source = apfs.scan(
+            src, source=True, min_file=self.policy.min_file, system=self.store.system
+        )
         if not source.eligible:
             raise apfs.Skip("already compressed or too small")
         if source.compressed:
@@ -155,7 +159,13 @@ class Worker:
             apfs.clone(src, self.snapshot)
         self.checkpoint("cloned")
         after = apfs.prepare_copy(
-            self.snapshot, self.candidate, self.work, source, item.hash, self.lease
+            self.snapshot,
+            self.candidate,
+            self.work,
+            source,
+            item.hash,
+            self.lease,
+            system=self.store.system,
         )
         if not after.compressed or not worth(
             source.allocated, after.allocated, self.policy.min_percent

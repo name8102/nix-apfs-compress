@@ -72,6 +72,17 @@ def parser():
             c.add_argument(
                 "--reconcile", type=positive, default=900, help="seconds between repair checks"
             )
+    commands.add_parser("preflight", help="Check system prerequisites without installing")
+    commands.add_parser("admin-install", help=argparse.SUPPRESS)
+    commands.add_parser("status", help="Read aggregate launchd service status")
+    commands.add_parser(
+        "system-tick", help="Run one enrolled system batch (installed job only)"
+    )
+    trial = commands.add_parser(
+        "trial-tick", help="Exercise the same policy in a private store"
+    )
+    trial.add_argument("--root", type=Path, required=True)
+    trial.add_argument("--init", action="store_true")
     return p
 
 
@@ -184,6 +195,29 @@ def watch(w, args):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command in ("admin-install", "preflight"):
+            from .installer import install, preflight
+
+            if args.command == "admin-install":
+                install()
+            else:
+                preflight()
+            return 0
+        if args.command == "status":
+            from .service import STATUS
+
+            emit(**json.loads(STATUS.read_text()))
+            return 0
+        if args.command == "system-tick":
+            from .service import system_tick
+
+            return system_tick()
+        if args.command == "trial-tick":
+            from .service import ManagedStore, service_pass
+
+            report = service_pass(ManagedStore(args.root), initialize=args.init)
+            emit(**report)
+            return 0 if report["status"] != "error" else 1
         if args.command == "plan":
             plan(args)
             return 0

@@ -76,6 +76,9 @@ class State:
             if full and not floor
             else store.query("id>?", (floor if full else max(cursor, floor),))
         )
+        exclusion = getattr(store, "excluded", None)
+        if exclusion is not None:
+            items = [i for i in items if not exclusion(i)]
         changed = 0
         with self.db:
             if full:

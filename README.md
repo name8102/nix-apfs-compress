@@ -2,11 +2,21 @@
 
 Lix Store 的 macOS 原生增量压缩工具。用系统自带的 `ditto` 压缩副本，核对 NAR 哈希和元数据后用 APFS 原子交换。读文件、执行程序时由 macOS 负责解压。
 
-**v0.1.0 的写入范围为当前用户拥有的隔离 Lix Store。** 系统 Store 只用于列出软件包和读取预览源文件。无需修改 Lix 源码或配置，无需 sudo，也没有注册 launchd 服务。
+**v0.2.0 增加多用户系统服务。** 普通命令仍只能写用户私有的隔离 Store。只有单独安装、通过本机管理员认证的系统 LaunchDaemon 才能处理生产 Store。它只处理部署后首次出现的路径，不会回扫安装时的已有包。
+
+## 服务状态
+
+```sh
+cd ~/Documents/Project/lix-apfs
+./dist/lix-apfs.pyz status
+/bin/launchctl print system/local.lix-apfs
+```
+
+这是按批次启动的系统任务，默认每 60 秒运行一次。空闲时进程会退出。检查上次退出码以及状态报告中的时间、起点和任务计数。详情见 [生产部署和停用](docs/production.md)。未安装时可以直接使用下面的隔离预览。
 
 ## 快速试用
 
-在 Mac 项目目录运行。需要 Python 3.11+、APFS 和已有 Lix，工具从 `/nix/var/nix/profiles/default/bin` 调用 `nix-store` 和 `nix-hash`。不需要第三方 Python 包。
+在 Mac 项目目录运行。需要 Python 3.11+（系统服务固定使用已单独测试的 Apple CLT Python 3.9）、APFS 和已有 Lix，工具从 `/nix/var/nix/profiles/default/bin` 调用 `nix-store` 和 `nix-hash`。不需要第三方 Python 包。
 
 ```sh
 cd ~/Documents/Project/lix-apfs
@@ -52,7 +62,7 @@ NIX_CONF_DIR="$ROOT" NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='build-users-group
 
 首次选择的 `--new-only` 起点在重启后仍然生效。已有完整处理记录的工作区不能直接改成首次基线模式。默认只考虑至少有一个未压缩普通文件达到 4096 字节的包，要求整个包节省至少 10%。可用 `--min-file` 和 `--min-percent` 调整。单个文件是否压缩由 ditto 决定。硬链接、特殊标志、部分压缩、可写文件等会导致跳过整个路径。
 
-`watch` 用 kqueue 唤醒，默认 15 秒补查新增 ID，900 秒对账一次，识别保留 ID 但 inode 改变的修复。失败任务退避并让其他任务先运行。一次性运行返回 0 表示完成，75 表示有任务被延后，1 表示发生错误。未指定隔离根、系统根、root 身份和非私有根目录都不能启动写入操作。
+`watch` 用 kqueue 唤醒，默认 15 秒补查新增 ID，900 秒对账一次，识别保留 ID 但 inode 改变的修复。失败任务退避并让其他任务先运行。一次性运行返回 0 表示完成，75 表示有任务被延后，1 表示发生错误。交互式 run / watch / recover 命令要求提供私有隔离根，拒绝系统根和 root 身份。
 
 ## 验证与代码
 
