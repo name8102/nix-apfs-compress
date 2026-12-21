@@ -1,12 +1,13 @@
 --- /dev/null
 +++ b/src/libutil/apfs-nar.hh
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,198 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include <algorithm>
 +#include <array>
 +#include <cerrno>
 +#include <compression.h>
++#include <dispatch/dispatch.h>
 +#include <cstdint>
 +#include <cstdio>
 +#include <cstdlib>
@@ -79,22 +80,56 @@
 +    const uint64_t size;
 +    uint64_t remaining;
 +    size_t used = 0;
-+    std::array<unsigned char, chunk> input;
-+    std::array<unsigned char, chunk * 2> output;
-+    std::vector<unsigned char> scratch;
++    static constexpr size_t maxWidth = 8;
++    static size_t batchWidth(uint64_t length)
++    {
++        size_t width = maxWidth;
++        if (auto value = std::getenv("NIX_APFS_NAR_WIDTH")) {
++            if (value[0] < '1' || value[0] > '8' || value[1])
++                throw std::runtime_error("NIX_APFS_NAR_WIDTH must be 1..8");
++            width = static_cast<size_t>(value[0] - '0');
++        }
++        return std::min(width, static_cast<size_t>((length + chunk - 1) / chunk));
++    }
++
++    const size_t width;
++    const size_t scratchBytes;
++    std::unique_ptr<unsigned char[]> input, output, scratch;
++    std::array<size_t, maxWidth> lengths{};
 +    std::vector<uint32_t> offsets;
++
++    // No exception, allocation, fd access or TLS lookup on dispatch workers.
++    static void encode(void *context, size_t i) noexcept
++    {
++        auto &w = *static_cast<Writer *>(context);
++        w.lengths[i] = compression_encode_buffer(
++            w.output.get() + i * chunk * 2, chunk * 2,
++            w.input.get() + i * chunk, std::min(chunk, w.used - i * chunk),
++            w.scratch.get() + i * w.scratchBytes, COMPRESSION_LZFSE);
++    }
 +
 +    void emit()
 +    {
-+        size_t n = compression_encode_buffer(output.data(), output.size(),
-+            input.data(), used, scratch.data(), COMPRESSION_LZFSE);
-+        if (!n || n > UINT32_MAX - offsets.back())
-+            throw std::runtime_error("invalid APFS NAR block length");
-+        check(::fsetxattr(fd, "com.apple.ResourceFork", output.data(), n,
-+            offsets.back(), 0), "write APFS NAR block");
-+        offsets.push_back(offsets.back() + static_cast<uint32_t>(n));
-+        session.payload += n;
-+        ++session.blocks;
++        const size_t count = (used + chunk - 1) / chunk;
++        if (count == 1) encode(this, 0);
++        else dispatch_apply_f(count, DISPATCH_APPLY_AUTO, this, encode);
++
++        // dispatch_apply_f joins before return. Pack in order and submit one
++        // resource-fork write. The packed prefix cannot overlap a later slot.
++        const auto start = offsets.back();
++        size_t packed = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const auto n = lengths[i];
++            if (!n || n > UINT32_MAX - offsets.back())
++                throw std::runtime_error("invalid APFS NAR block length");
++            if (i) std::memmove(output.get() + packed, output.get() + i * chunk * 2, n);
++            packed += n;
++            offsets.push_back(offsets.back() + static_cast<uint32_t>(n));
++        }
++        check(::fsetxattr(fd, "com.apple.ResourceFork", output.get(), packed,
++            start, 0), "write APFS NAR batch");
++        session.payload += packed;
++        session.blocks += count;
 +        used = 0;
 +    }
 +
@@ -113,7 +148,11 @@
 +
 +    Writer(int file, Session &s, uint64_t length)
 +        : fd(file), session(s), size(length), remaining(length),
-+          scratch(compression_encode_scratch_buffer_size(COMPRESSION_LZFSE))
++          width(batchWidth(length)),
++          scratchBytes((compression_encode_scratch_buffer_size(COMPRESSION_LZFSE) + 63) & ~size_t(63)),
++          input(new unsigned char[width * chunk]),
++          output(new unsigned char[width * chunk * 2]),
++          scratch(new unsigned char[width * scratchBytes])
 +    {
 +        auto entries = 1 + (size+chunk-1)/chunk;
 +        offsets.reserve(entries);
@@ -125,11 +164,11 @@
 +        if (data.size() > remaining) throw std::runtime_error("excess NAR contents");
 +        remaining -= data.size();
 +        while (!data.empty()) {
-+            size_t n = std::min(chunk-used,data.size());
-+            std::memcpy(input.data()+used,data.data(),n);
++            size_t n = std::min(width*chunk-used,data.size());
++            std::memcpy(input.get()+used,data.data(),n);
 +            used += n;
 +            data.remove_prefix(n);
-+            if (used == chunk) emit();
++            if (used == width*chunk) emit();
 +        }
 +    }
 +
