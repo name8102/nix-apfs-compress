@@ -1,0 +1,65 @@
+# lix-apfs
+
+Lix Store 的 macOS 原生增量压缩工具。用系统自带的 `ditto` 压缩副本，核对 NAR 哈希和元数据后用 APFS 原子交换。读文件、执行程序时由 macOS 负责解压。
+
+**v0.1.0 的写入范围为当前用户拥有的隔离 Lix Store。** 系统 Store 只用于列出软件包和读取预览源文件。无需修改 Lix 源码或配置，无需 sudo，也没有注册 launchd 服务。
+
+## 快速试用
+
+在 Mac 项目目录运行。需要 Python 3.11+、APFS 和已有 Lix，工具从 `/nix/var/nix/profiles/default/bin` 调用 `nix-store` 和 `nix-hash`。不需要第三方 Python 包。
+
+```sh
+cd ~/Documents/Project/lix-apfs
+python3 build.py
+./dist/lix-apfs.pyz plan --match lix- --limit 5
+./dist/lix-apfs.pyz preview lix-2.92.0
+```
+
+也可用 `python3 -m lix_apfs` 代替单文件程序。若 PATH 中的 python3 版本较旧，可用 `/opt/homebrew/bin/python3 dist/lix-apfs.pyz`。
+
+`plan` 只读列出注册路径。这里的 nar_bytes 是序列化大小。预览时可传一个或多个完整 Store 路径，或传精确包名。短名相同时选 ID 最大的一项。程序会在 `/private/tmp` 创建独立 Store，将样本注册到其中，核对副本和原始登记的 NAR 哈希，压缩后执行 Lix 校验并清理。每行输出一个 JSON 对象。实际系统 Store 的可用空间不会因预览而增加。
+
+## 只处理新增路径
+
+以下命令创建独立的用户级 Store。在第一个终端运行，保留输出的 ROOT 路径。
+
+```sh
+cd ~/Documents/Project/lix-apfs
+ROOT="$(mktemp -d /private/tmp/lix-apfs-demo.XXXXXXXX)"
+printf '%s\n' "$ROOT"
+NIX_CONF_DIR="$ROOT" NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='build-users-group =' \
+  /nix/var/nix/profiles/default/bin/nix-store --store "local?root=$ROOT" --init
+./dist/lix-apfs.pyz watch --root "$ROOT" --new-only
+```
+
+第二个终端中将 ROOT 设置为上一步输出的路径。只对这个隔离 Store 添加测试包。
+
+```sh
+ROOT=/private/tmp/lix-apfs-demo.替换为实际后缀
+test -d "$ROOT/nix/store" && \
+NIX_CONF_DIR="$ROOT" NIX_USER_CONF_FILES=/dev/null NIX_CONFIG='build-users-group =' \
+  /nix/var/nix/profiles/default/bin/nix-store --store "local?root=$ROOT" --add \
+  /nix/var/nix/profiles/default/bin/nix
+```
+
+前台用 Ctrl+C 停止。上述手动创建的 ROOT 会保留，便于再运行和检查。自动清理的示例见 `preview` 和 `python3 -m unittest -v tests.test_cli`。
+
+| 命令 | 行为 |
+|---|---|
+| `watch --root "$ROOT" --new-only` | 第一次启动时持久化当前最大 ID，后续补处理停机期间新增的路径。按 Ctrl+C 退出。 |
+| `run --root "$ROOT" --limit 10` | 对账并处理一批。若未设起点，首次会将隔离 Store 中的已有包纳入队列。 |
+| `recover --root "$ROOT"` | 读取中断日志并核对实际注册状态、目录身份和哈希。run / watch 启动时自动执行。 |
+
+首次选择的 `--new-only` 起点在重启后仍然生效。已有完整处理记录的工作区不能直接改成首次基线模式。默认只考虑至少有一个未压缩普通文件达到 4096 字节的包，要求整个包节省至少 10%。可用 `--min-file` 和 `--min-percent` 调整。单个文件是否压缩由 ditto 决定。硬链接、特殊标志、部分压缩、可写文件等会导致跳过整个路径。
+
+`watch` 用 kqueue 唤醒，默认 15 秒补查新增 ID，900 秒对账一次，识别保留 ID 但 inode 改变的修复。失败任务退避并让其他任务先运行。一次性运行返回 0 表示完成，75 表示有任务被延后，1 表示发生错误。未指定隔离根、系统根、root 身份和非私有根目录都不能启动写入操作。
+
+## 验证与代码
+
+```sh
+python3 -B -m unittest discover -v
+```
+
+macOS 全套测试使用 Lix 以及 Store 中已有的 Bash、zstd。Linux 可运行通用测试，macOS 专项自动跳过。项目源码见 [事务引擎](lix_apfs/engine.py)、[APFS 操作](lix_apfs/apfs.py)、[增量状态](lix_apfs/state.py) 和 [Lix 适配](lix_apfs/store.py)。
+
+[实测数据与边界](docs/validation.md) · [逐包结果](docs/benchmark.jsonl)

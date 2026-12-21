@@ -1,0 +1,211 @@
+"""CLI for catalogue inspection, isolated previews and compression workers."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import select
+import sqlite3
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+from .engine import Policy, worker
+from .lab import lab
+from .store import Busy, Invalid, Store
+
+
+def emit(**data):
+    print(json.dumps(data, ensure_ascii=True, sort_keys=True), flush=True)
+
+
+def positive(n):
+    if int(n) < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return int(n)
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="lix-apfs", description=__doc__)
+    commands = p.add_subparsers(dest="command", required=True)
+    for name, help_text in [
+        ("plan", "List registered paths by NAR size, read only"),
+        ("preview", "Measure on disposable copies of named packages"),
+        ("run", "Process a batch in a private user-owned store"),
+        ("watch", "Monitor a private store in the foreground"),
+        ("recover", "Reconcile interrupted work in a private store"),
+    ]:
+        c = commands.add_parser(name, help=help_text)
+        if name == "plan":
+            c.add_argument("--root", type=Path, default=Path("/"))
+            c.add_argument("--match", default="", help="substring in package name")
+            c.add_argument("--limit", type=positive, default=10)
+        elif name == "preview":
+            c.add_argument(
+                "packages", nargs="+", help="exact package names or full /nix/store paths"
+            )
+        else:
+            c.add_argument(
+                "--root", type=Path, required=True, help="private root of local?root=…"
+            )
+        if name in ("run", "watch", "preview"):
+            c.add_argument(
+                "--min-file",
+                type=positive,
+                default=4096,
+                help="skip paths with no files this large",
+            )
+            c.add_argument("--min-percent", type=int, default=10)
+        if name in ("run", "watch"):
+            c.add_argument(
+                "--new-only",
+                action="store_true",
+                help="persist a starting ID on first use, excluding existing paths",
+            )
+            c.add_argument("--limit", type=positive, help="maximum jobs per batch")
+        if name == "watch":
+            c.add_argument(
+                "--poll", type=positive, default=15, help="idle poll interval in seconds"
+            )
+            c.add_argument(
+                "--reconcile", type=positive, default=900, help="seconds between repair checks"
+            )
+    return p
+
+
+def plan(args):
+    items = Store(args.root).query()
+    matches = sorted(
+        (i for i in items if args.match in i.name[33:]), key=lambda i: i.size, reverse=True
+    )
+    for item in matches[: args.limit]:
+        emit(path="/nix/store/" + item.name, nar_bytes=item.size, id=item.id)
+    emit(registered=len(items), matched=len(matches))
+
+
+def preview(names, policy):
+    if sys.platform != "darwin" or os.geteuid() == 0:
+        raise Invalid("Preview requires a non-root user on macOS")
+    live = Store(Path("/"))
+    items = live.query()
+    chosen = {}
+    for name in names:
+        matches = [i for i in items if name in (i.name[33:], i.name, "/nix/store/" + i.name)]
+        if not matches:
+            raise Invalid(f"Package not found: {name}. Use plan --match to select a package")
+        item = max(matches, key=lambda i: i.id)
+        chosen[item.name] = item
+    before = after = errors = compressed = 0
+    with lab() as sandbox, worker(sandbox.store, policy) as w:
+        for item in chosen.values():
+            # --add is always addressed to the private root. Never run GC or repair on the source.
+            src = live.dir / item.name
+            if not (src.is_dir() and not src.is_symlink()) and not (
+                src.is_file() and not src.is_symlink()
+            ):
+                raise Invalid(f"Unsupported preview input: {item.name}")
+            copy = sandbox.add(src)
+            if not copy or copy.hash != item.hash:
+                raise Invalid(
+                    f"Original registration does not match temporary copy: {item.name}"
+                )
+            w.state.discover(sandbox.store)
+            result = w.process(copy)
+            emit(**{**result, "path": item.name})
+            if result["status"] == "compressed":
+                compressed += 1
+                before += result["before"]
+                after += result["after"]
+            elif result["status"] != "skipped":
+                errors += 1
+        sandbox.verify()
+    emit(
+        paths=len(chosen),
+        compressed=compressed,
+        errors=errors,
+        compressed_before=before,
+        compressed_after=after,
+        saved_bytes=before - after,
+        verified=True,
+        temporary_store_removed=True,
+    )
+    return int(bool(errors))
+
+
+def batch(w, full, limit, watching=False):
+    errors = deferred = 0
+    for result in w.cycle(full=full, limit=limit, watch=watching):
+        emit(**result)
+        errors += result.get("status") == "error"
+        deferred += result.get("status") == "deferred"
+    return 1 if errors else 75 if deferred else 0
+
+
+def watch(w, args):
+    # Register before scanning. Even if events coalesce or arrive early, the timeout
+    # checks for new registrations. A full pass catches same-ID replacements.
+    fd = os.open(w.store.dir, os.O_EVTONLY)
+    try:
+        with closing(select.kqueue()) as kq:
+            kq.control(
+                [
+                    select.kevent(
+                        fd,
+                        filter=select.KQ_FILTER_VNODE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                        fflags=select.KQ_NOTE_WRITE
+                        | select.KQ_NOTE_DELETE
+                        | select.KQ_NOTE_RENAME,
+                    )
+                ],
+                0,
+            )
+            due = 0
+            emit(watching=str(w.store.dir))
+            while True:
+                full = time.monotonic() >= due
+                if full:
+                    due = time.monotonic() + args.reconcile
+                try:
+                    batch(w, full, args.limit, watching=True)
+                except Busy as exc:
+                    emit(status="deferred", reason=str(exc))
+                events = kq.control(None, 1, max(0, min(args.poll, due - time.monotonic())))
+                if events:
+                    if events[0].fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME):
+                        raise Invalid("Store moved; restart the worker")
+                    time.sleep(0.25)
+    finally:
+        os.close(fd)
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        if args.command == "plan":
+            plan(args)
+            return 0
+        policy = Policy(getattr(args, "min_file", 4096), getattr(args, "min_percent", 10))
+        if args.command == "preview":
+            return preview(args.packages, policy)
+        with worker(Store(args.root), policy) as w:
+            if args.command in ("run", "watch"):
+                baseline = w.state.configure(w.store, args.new_only, vars(policy))
+                if baseline:
+                    emit(only_after_id=baseline["after"])
+            if args.command == "watch":
+                watch(w, args)
+            elif args.command == "recover":
+                emit(recovered=w.recover())
+            else:
+                status = batch(w, True, args.limit)
+                emit(summary=w.state.summary())
+                return status
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except (Invalid, Busy, OSError, sqlite3.Error, ValueError, RuntimeError) as e:
+        print(f"lix-apfs: {e}", file=sys.stderr)
+        return 75 if isinstance(e, Busy) else 1
