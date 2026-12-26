@@ -51,7 +51,7 @@ def env_root(d):
     return env
 
 
-def make_cache(d, paths, compression="none"):
+def make_cache(d, paths, compression="none", *, source=None):
     assert compression in ("none", "xz")
     env = env_root(d)
     env.pop("NIX_STATE_DIR")
@@ -66,7 +66,7 @@ def make_cache(d, paths, compression="none"):
             STOCK / "bin/nix",
             "copy",
             "--from",
-            "local?read-only=true",
+            "local?read-only=true" if source is None else "local?root=" + str(source),
             "--to",
             cache + "?compression=" + compression + "&secret-key=" + str(sk),
             *paths,
@@ -148,7 +148,7 @@ def daemon(binary, d, env, untrusted=True, report_pid=False):
         address.unlink(missing_ok=True)
 
 
-def validate(d, env, records):
+def validate(d, env, records, *, tools=True):
     rows = registered(d)
     assert rows == records, (
         len(rows),
@@ -168,6 +168,19 @@ def validate(d, env, records):
             allocated += st.st_blocks * 512
             files += 1
             compressed += int(bool(st.st_flags & stat.UF_COMPRESSED))
+    if tools:
+        check_tools(d, rows, env)
+    return dict(
+        files=files,
+        compressed=compressed,
+        total=total,
+        allocated=allocated,
+        paths=len(rows),
+        hash=hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest(),
+    )
+
+
+def check_tools(d, rows, env):
     for command, args, expected in [
         ("jq", ["-n", "3+4"], b"7"),
         ("rg", ["--version"], b"ripgrep"),
@@ -184,14 +197,6 @@ def validate(d, env, records):
         assert p is not None
         assert expected in run([p, *args], env).stdout
         run(["/usr/bin/codesign", "--verify", p], env)
-    return dict(
-        files=files,
-        compressed=compressed,
-        total=total,
-        allocated=allocated,
-        paths=len(rows),
-        hash=hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest(),
-    )
 
 
 def trial(pkg, paths, d, cache, public, records, width, mode):

@@ -87,7 +87,8 @@ class Writer {
     Session &session;
     const uint64_t size;
     uint64_t remaining;
-    size_t used = 0;
+    size_t used = 0, scheduled = 0;
+    uint64_t batchStart = 0;
     static constexpr size_t maxWidth = 8;
     static size_t batchWidth(uint64_t length)
     {
@@ -112,7 +113,7 @@ class Writer {
         auto &w = *static_cast<Writer *>(context);
         w.lengths[i] = compression_encode_buffer(
             w.output.get() + i * chunk * 2, chunk * 2,
-            w.input.get() + i * chunk, std::min(chunk, w.used - i * chunk),
+            w.input.get() + i * chunk, std::min<uint64_t>(chunk, w.size - w.batchStart - i * chunk),
             w.scratch.get() + i * w.scratchBytes, COMPRESSION_LZFSE);
     }
 
@@ -122,6 +123,7 @@ class Writer {
         if (!encoded) {
             if (count == 1) encode(this, 0);
             else session.pool.apply(count, this, encode);
+            scheduled = 0;
         }
 
         // BatchPool completes before return. Pack in order and submit one
@@ -144,6 +146,7 @@ class Writer {
                 start, 0), "write APFS NAR batch");
         session.payload += packed;
         session.blocks += count;
+        batchStart += used;
         used = 0;
         return true;
     }
@@ -196,7 +199,13 @@ public:
         offsets.push_back(static_cast<uint32_t>(entries*4));
     }
 
-    void append(std::string_view data)
+    ~Writer()
+    {
+        // Input errors can unwind the parser while helpers still own slots.
+        if (scheduled) session.pool.wait();
+    }
+
+    void append(std::string_view data, bool streaming = false)
     {
         if (data.size() > remaining) throw std::runtime_error("excess NAR contents");
         remaining -= data.size();
@@ -206,6 +215,12 @@ public:
             used += n;
             data.remove_prefix(n);
             if (used == width*chunk && (remaining || !data.empty())) emit();
+            else if (streaming && remaining && size > width * chunk && used / chunk > scheduled) {
+                // Large, non-bufferable NARs cannot link early. Encode full
+                // slots while the client decompresses the rest of this batch.
+                scheduled = used / chunk;
+                session.pool.submit(scheduled, this, encode);
+            }
         }
     }
 

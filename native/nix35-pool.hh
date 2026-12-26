@@ -48,35 +48,52 @@ public:
         for (auto & worker : workers) worker.join();
     }
 
-    void apply(size_t count, void * context, Encode fn)
+    // Single producer. Extend a batch without waiting for the next input
+    // chunk. Only slots below count may be touched by helper threads.
+    void submit(size_t count, void * context, Encode fn)
     {
-        // The importing thread always encodes block 0. Under thread pressure
-        // the same representation is produced by fewer workers or inline.
-        while (workers.size() + 1 < count) {
+        while (workers.size() < count) {
             try {
                 workers.emplace_back([this] { serve(); });
             } catch (const std::system_error &) {
                 break;
             }
         }
-        if (workers.empty()) {
-            for (size_t i = 0; i < count; ++i) fn(context, i);
-            return;
-        }
+        size_t added;
         {
             std::lock_guard lock(mutex);
+            added = count - end;
             target = context;
             encode = fn;
-            next = 1;
             end = count;
-            pending = count - 1;
+            pending += added;
         }
-        ready.notify_all();
-        fn(context, 0);
+        if (added == 1) ready.notify_one();
+        else if (added) ready.notify_all();
+    }
+
+    void wait()
+    {
         std::unique_lock lock(mutex);
+        // Help with unclaimed slots, including when thread creation failed.
+        while (next < end) {
+            auto i = next++;
+            lock.unlock();
+            encode(target, i);
+            lock.lock();
+            --pending;
+        }
         done.wait(lock, [&] { return pending == 0; });
+        next = end = 0;
         target = nullptr;
         encode = nullptr;
+    }
+
+    void apply(size_t count, void * context, Encode fn)
+    {
+        submit(count - 1, context, fn);
+        fn(context, count - 1);
+        wait();
     }
 };
 }

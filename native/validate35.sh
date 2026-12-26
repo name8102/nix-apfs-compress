@@ -31,9 +31,10 @@ for sanitizer in thread address,undefined; do
     c++ -std=c++20 -g -O1 -fsanitize="$sanitizer" -fno-sanitize-recover=all \
         native/check-pool.cc -o "$out/pool-$sanitizer"
     "$out/pool-$sanitizer"
+    c++ -std=c++20 -g -O1 -Wall -Wextra -Werror -fsanitize="$sanitizer" -fno-sanitize-recover=all \
+        native/check-writer.cc -lcompression -lz -o "$out/writer-$sanitizer"
+    "$out/writer-$sanitizer"
 done
-c++ -std=c++20 -O2 -Wall -Wextra -Werror native/check-writer.cc -lcompression -lz -o "$out/writer"
-"$out/writer"
 python3 -B native/test_nix35.py --stock --binary "$stock"
 python3 -B native/test_nix35.py --binary "$bin"
 python3 -B native/edge35.py "$bin"
@@ -51,11 +52,12 @@ if [ "$bench" = 1 ]; then
     dir=$(mktemp -d "$out/trials.XXXXXXXX")
     echo "Benchmark logs in $dir"
     python3 -B native/cache35.py --binary "$bin" --rounds 6 >"$dir/signed.jsonl"
-    python3 -B native/stress35.py "$bin" --rounds 3 >"$dir/stress.jsonl"
+    python3 -B native/stress35.py "$bin" --rounds 6 >"$dir/stress.jsonl"
+    python3 -B native/stress35.py "$bin" --independent --rounds 6 >"$dir/disjoint.jsonl"
     python3 -B native/stream35.py "$bin" >"$dir/stream.jsonl"
     python3 -B native/links35.py "$bin" >"$dir/links.jsonl"
     python3 -B native/read35.py "$bin" >"$dir/read.jsonl"
-    python3 -B native/report35.py "$dir/signed.jsonl" "$dir/stress.jsonl"
+    python3 -B native/report35.py "$dir/signed.jsonl" "$dir/stress.jsonl" "$dir/disjoint.jsonl"
 else
     python3 -B native/cache35.py --binary "$bin" --quick
 fi

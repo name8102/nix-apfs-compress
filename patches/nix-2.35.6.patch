@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/libstore/apfs-nar.hh
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,318 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "nix/util/error.hh"
@@ -91,7 +91,8 @@
 +    Session &session;
 +    const uint64_t size;
 +    uint64_t remaining;
-+    size_t used = 0;
++    size_t used = 0, scheduled = 0;
++    uint64_t batchStart = 0;
 +    static constexpr size_t maxWidth = 8;
 +    static size_t batchWidth(uint64_t length)
 +    {
@@ -116,7 +117,7 @@
 +        auto &w = *static_cast<Writer *>(context);
 +        w.lengths[i] = compression_encode_buffer(
 +            w.output.get() + i * chunk * 2, chunk * 2,
-+            w.input.get() + i * chunk, std::min(chunk, w.used - i * chunk),
++            w.input.get() + i * chunk, std::min<uint64_t>(chunk, w.size - w.batchStart - i * chunk),
 +            w.scratch.get() + i * w.scratchBytes, COMPRESSION_LZFSE);
 +    }
 +
@@ -126,6 +127,7 @@
 +        if (!encoded) {
 +            if (count == 1) encode(this, 0);
 +            else session.pool.apply(count, this, encode);
++            scheduled = 0;
 +        }
 +
 +        // BatchPool completes before return. Pack in order and submit one
@@ -148,6 +150,7 @@
 +                start, 0), "write APFS NAR batch");
 +        session.payload += packed;
 +        session.blocks += count;
++        batchStart += used;
 +        used = 0;
 +        return true;
 +    }
@@ -200,7 +203,13 @@
 +        offsets.push_back(static_cast<uint32_t>(entries*4));
 +    }
 +
-+    void append(std::string_view data)
++    ~Writer()
++    {
++        // Input errors can unwind the parser while helpers still own slots.
++        if (scheduled) session.pool.wait();
++    }
++
++    void append(std::string_view data, bool streaming = false)
 +    {
 +        if (data.size() > remaining) throw Error("excess NAR contents");
 +        remaining -= data.size();
@@ -210,6 +219,12 @@
 +            used += n;
 +            data.remove_prefix(n);
 +            if (used == width*chunk && (remaining || !data.empty())) emit();
++            else if (streaming && remaining && size > width * chunk && used / chunk > scheduled) {
++                // Large, non-bufferable NARs cannot link early. Encode full
++                // slots while the client decompresses the rest of this batch.
++                scheduled = used / chunk;
++                session.pool.submit(scheduled, this, encode);
++            }
 +        }
 +    }
 +
@@ -346,7 +361,7 @@
 +    {
 +        key(data);
 +        if (small) small->append(data);
-+        else if (writer) writer->append(data);
++        else if (writer) writer->append(data, true);
 +        else plain(data);
 +    }
 +};
@@ -571,7 +586,7 @@
 +#endif
 --- /dev/null
 +++ b/src/libstore/apfs-pool.hh
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,99 @@
 +#pragma once
 +#include <condition_variable>
 +#include <mutex>
@@ -622,35 +637,52 @@
 +        for (auto & worker : workers) worker.join();
 +    }
 +
-+    void apply(size_t count, void * context, Encode fn)
++    // Single producer. Extend a batch without waiting for the next input
++    // chunk. Only slots below count may be touched by helper threads.
++    void submit(size_t count, void * context, Encode fn)
 +    {
-+        // The importing thread always encodes block 0. Under thread pressure
-+        // the same representation is produced by fewer workers or inline.
-+        while (workers.size() + 1 < count) {
++        while (workers.size() < count) {
 +            try {
 +                workers.emplace_back([this] { serve(); });
 +            } catch (const std::system_error &) {
 +                break;
 +            }
 +        }
-+        if (workers.empty()) {
-+            for (size_t i = 0; i < count; ++i) fn(context, i);
-+            return;
-+        }
++        size_t added;
 +        {
 +            std::lock_guard lock(mutex);
++            added = count - end;
 +            target = context;
 +            encode = fn;
-+            next = 1;
 +            end = count;
-+            pending = count - 1;
++            pending += added;
 +        }
-+        ready.notify_all();
-+        fn(context, 0);
++        if (added == 1) ready.notify_one();
++        else if (added) ready.notify_all();
++    }
++
++    void wait()
++    {
 +        std::unique_lock lock(mutex);
++        // Help with unclaimed slots, including when thread creation failed.
++        while (next < end) {
++            auto i = next++;
++            lock.unlock();
++            encode(target, i);
++            lock.lock();
++            --pending;
++        }
 +        done.wait(lock, [&] { return pending == 0; });
++        next = end = 0;
 +        target = nullptr;
 +        encode = nullptr;
++    }
++
++    void apply(size_t count, void * context, Encode fn)
++    {
++        submit(count - 1, context, fn);
++        fn(context, count - 1);
++        wait();
 +    }
 +};
 +}

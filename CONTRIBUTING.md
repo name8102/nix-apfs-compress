@@ -26,7 +26,9 @@ read-only fixture inputs. The space test mounts and detaches its own bounded
 do not commit them. The [report](native/report35.py) checks comparability
 and flags allocation above 60% of stock or times above 3× local / 2× daemon.
 Investigate on an idle machine rather than treating noisy timing as proof.
-See [measurements](docs/benchmarks.md).
+For a daemon change, use the [paired benchmark](docs/benchmarks.md#why-eight-clients-can-look-slow)
+with a previous patched build as baseline. Check the disjoint as well as the
+overlapping workload; identical client requests do not imply concurrent encodes.
 
 For a host already running nix-darwin, optionally run
 `nix develop -c sh native/validate35.sh --system /path/to/built-system`

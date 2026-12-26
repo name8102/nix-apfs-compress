@@ -37,7 +37,7 @@ struct File final : CreateRegularFileSink
     {
         key(data);
         if (small) small->append(data);
-        else if (writer) writer->append(data);
+        else if (writer) writer->append(data, true);
         else plain(data);
     }
 };

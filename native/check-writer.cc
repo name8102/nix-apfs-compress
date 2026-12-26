@@ -30,7 +30,7 @@ static void exercise(size_t n, std::mt19937 &rng, bool random)
     std::string_view rest(bytes);
     while (!rest.empty()) {
         auto part = rest.substr(0, 1 + rng() % 150000);
-        writer->append(part);
+        writer->append(part, true);
         rest.remove_prefix(part.size());
     }
     const bool buffered = writer->buffered();
@@ -58,12 +58,34 @@ static void exercise(size_t n, std::mt19937 &rng, bool random)
     assert(close(fd) == 0);
 }
 
+static void interrupted()
+{
+    Session session;
+    // A truncated NAR must join pending encodes before freeing the buffer.
+    // Reuse the same pool immediately, including after an incomplete batch.
+    std::string prefix(7 * 65536, 'z');
+    for (size_t i = 1; i <= 7; ++i) {
+        try {
+            Writer writer(-1, session, 16 * 65536);
+            writer.append(std::string_view(prefix).substr(0, i * 65536), true);
+            writer.finish();
+            assert(false);
+        } catch (const std::runtime_error & error) {
+            assert(std::string_view(error.what()) == "short NAR contents");
+        }
+        Writer next(-1, session, prefix.size());
+        next.append(prefix, true);
+        assert(next.finish());
+    }
+}
+
 int main()
 {
     setenv("NIX_APFS_NAR", "1", 1);
     std::mt19937 rng(42);
     for (unsigned width = 1; width <= 8; ++width) {
         setenv("NIX_APFS_NAR_WIDTH", std::to_string(width).c_str(), 1);
+        interrupted();
         for (size_t batch : {1, 2})
             for (int delta : {-1, 0, 1})
                 for (bool random : {false, true})

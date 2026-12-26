@@ -13,22 +13,17 @@ def read(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def summarize(bench, stress):
+def summarize(bench, stress, disjoint=None):
     rows = read(bench)
     concurrent = read(stress)
     groups = defaultdict(list)
-    tests = defaultdict(list)
     for r in rows:
         groups[r["mode"], r["width"]].append(r)
-    for r in concurrent:
-        tests[r["clients"], r["width"]].append(r)
     assert set(groups) == {("local", w) for w in [0, 1, 4, 8]} | {("daemon", w) for w in [0, 8]}
-    assert set(tests) == {(n, w) for n in [4, 8] for w in [0, 8]}
-    for matrix, minimum in [(groups, 2), (tests, 1)]:
-        n = len(next(iter(matrix.values())))
-        assert n >= minimum and all(
-            sorted(r["trial"] for r in v) == list(range(n)) for v in matrix.values()
-        )
+    n = len(next(iter(groups.values())))
+    assert n >= 2 and all(
+        sorted(r["trial"] for r in v) == list(range(n)) for v in groups.values()
+    )
     closure = {(r["hash"], r["paths"], r["files"], r["total"]) for r in rows + concurrent}
     assert len(closure) == 1
     (digest, paths, files, size) = closure.pop()
@@ -66,18 +61,50 @@ def summarize(bench, stress):
     for (mode, width), trials in sorted(groups.items()):
         values = [r for r in trials if r["trial"] > 0]
         print(mode, width, len(values), *(metric(values, k) for k in columns))
-    print("Concurrent .nar.xz, daemon process tree sampled, all trials")
-    print("clients width n seconds median_peak_MiB max_peak_MiB median_workers")
-    for (n, width), v in sorted(tests.items()):
-        assert all(r["workers"] >= 2 and r["samples"] >= 2 for r in v)
+    if not any(r["variant"] == "baseline" for r in concurrent):
+        assert {4, 8} <= {r["clients"] for r in concurrent}
+    compare(concurrent, independent=False)
+    if disjoint:
+        separate = read(disjoint)
+        assert {r["clients"] for r in separate} == {r["clients"] for r in concurrent}
+        compare(separate, independent=True)
+
+
+def compare(rows, independent):
+    # Pair within a round. Dividing separate medians can exaggerate a
+    # slowdown if the host was unusually busy for just one of the runs.
+    assert len({(r["hash"], r["paths"], r["files"], r["total"]) for r in rows}) == 1
+    assert all(r["independent"] == independent for r in rows)
+    assert len({r["compression"] for r in rows}) == 1
+    assert (
+        len({(r["allocated"], r["compressed"], r["encoded"]) for r in rows if r["width"]}) == 1
+    )
+    counts = {r["clients"] for r in rows}
+    variants = {r["variant"] for r in rows}
+    assert {"stock", "candidate"} <= variants
+    assert all(r["workers"] >= min(2, r["clients"]) and r["samples"] >= 2 for r in rows)
+    assert all((r["variant"] == "stock") == (r["width"] == 0) for r in rows)
+    print("Disjoint NARs" if independent else "Overlapping closures", rows[0]["compression"])
+    print("clients variant n seconds client_cpu_s median_peak_MiB paired_vs_stock")
+    groups = defaultdict(dict)
+    for r in rows:
+        key = (r["clients"], r["variant"])
+        assert r["trial"] not in groups[key]
+        groups[key][r["trial"]] = r
+    assert set(groups) == {(n, v) for n in counts for v in variants}
+    expected = set(range(len(next(iter(groups.values())))))
+    for (clients, name), group in sorted(groups.items()):
+        assert expected and group.keys() == expected
+        control = groups[clients, "stock"]
+        paired = [r["seconds"] / control[i]["seconds"] for i, r in group.items()]
         print(
-            n,
-            width,
-            len(v),
-            metric(v, "seconds"),
-            metric(v, "peak"),
-            f"{max(r['peak'] for r in v) / MIB:.4f}",
-            metric(v, "workers"),
+            clients,
+            name,
+            len(group),
+            f"{median(r['seconds'] for r in group.values()):.4f}",
+            f"{median(r['client_cpu'] for r in group.values()):.4f}",
+            f"{median(r['peak'] for r in group.values()) / MIB:.2f}",
+            f"{median(paired):.2f}x",
         )
 
 
@@ -85,7 +112,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("bench", type=Path)
     parser.add_argument("stress", type=Path)
+    parser.add_argument("disjoint", nargs="?", type=Path)
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
-    summarize(args.bench, args.stress)
+    summarize(args.bench, args.stress, args.disjoint)

@@ -27,6 +27,9 @@ void hammer(size_t seed)
         nix::apfsNar::BatchPool pool;
         for (size_t i = 0; i < 1000; ++i) {
             Batch work{seed + i, 1 + ((i * 3 + lifetime) % 8)};
+            if (i % 2)
+                for (size_t n = 1; n < work.width; ++n)
+                    pool.submit(n, &work, Batch::encode);
             pool.apply(work.width, &work, Batch::encode);
             for (size_t j = 0; j < 8; ++j)
                 assert(work.result[j] == (j < work.width ? work.sequence * 10 + j + 1 : 0));
