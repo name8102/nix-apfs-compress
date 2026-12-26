@@ -23,6 +23,7 @@ def build():
             root / "native/backfill.cc",
             "-lcompression",
             "-lz",
+            "-lsqlite3",
             "-o",
             helper.with_suffix(".tmp"),
         ],

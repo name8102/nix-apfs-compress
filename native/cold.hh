@@ -8,6 +8,7 @@
 #include <sys/file.h>
 #include <ctime>
 #include <iostream>
+#include "cold-index.hh"
 
 namespace cold {
 using namespace nix::apfsNar;
@@ -101,22 +102,87 @@ struct Temp {
     ~Temp() { if (discard) ::unlinkat(parent, name.c_str(), 0); }
 };
 
+// Only Cargo's intermediate outputs. In particular, never traverse arbitrary
+// build-script OUT_DIR data, bundles, tests or top-level executable products.
+enum class Tree { generic, target, profile, build, package, hash, libs, incremental, unit, session };
+
+inline bool artifact(Tree tree, std::string_view name)
+{
+    if (tree == Tree::generic) return true;
+    if (tree == Tree::session)
+        return name.ends_with(".o") || name == "dep-graph.bin"
+            || name == "query-cache.bin" || name == "work-products.bin";
+    if (tree != Tree::libs || !name.starts_with("lib")) return false;
+    if (name.ends_with(".rlib")) name.remove_suffix(5);
+    else if (name.ends_with(".rmeta")) name.remove_suffix(6);
+    else return false;
+    return name.size() > 20 && name[name.size()-17] == '-'
+        && name.substr(name.size()-16).find_first_not_of("0123456789abcdef") == name.npos;
+}
+
+inline std::optional<Tree> subtree(Tree parent, std::string_view name)
+{
+    switch (parent) {
+    case Tree::generic: return Tree::generic;
+    case Tree::target:
+        if (name == "debug" || name == "release") return Tree::profile;
+        break;
+    case Tree::profile:
+        if (name == "deps") return Tree::libs;
+        if (name == "build") return Tree::build;
+        if (name == "incremental") return Tree::incremental;
+        break;
+    case Tree::build: return Tree::package;
+    case Tree::package:
+        if (name.size() == 16 && name.find_first_not_of("0123456789abcdef") == name.npos)
+            return Tree::hash;
+        break;
+    case Tree::hash:
+        if (name == "out") return Tree::libs;
+        break;
+    case Tree::incremental: return Tree::unit;
+    case Tree::unit:
+        if (name.starts_with("s-") && !name.ends_with("-working")) return Tree::session;
+        break;
+    default: break;
+    }
+    return {};
+}
+
+inline bool cargoMarker(int dir)
+{
+    Fd tag(::openat(dir, "CACHEDIR.TAG", O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
+    struct stat st{};
+    if (tag.fd < 0 || ::fstat(tag.fd, &st) || !S_ISREG(st.st_mode)) return false;
+    constexpr std::string_view marker = "Signature: 8a477f597d28d172789f06886806bc55";
+    char buf[marker.size()];
+    return ::read(tag.fd, buf, sizeof buf) == sizeof buf && !std::memcmp(buf, marker.data(), sizeof buf);
+}
+
 struct Job {
     bool apply, cache, unlock;
     int root;
     time_t cutoff;
     uint64_t limit, percent;
     dev_t device;
+    Index &index;
+    time_t incrementalCutoff;
+    uint64_t hits=0, reusedBytes=0, cooling=0;
     uint64_t files=0, tested=0, passed=0, saved=0, checkedBytes=0, shared=0, protectedFiles=0, busy=0, locked=0;
 
     bool full() const { return limit && tested >= limit; }
 
-    void process(int dir, const char *name, const struct stat &st, bool writable)
+    void process(int dir, const char *name, const struct stat &st, bool writable, Tree tree)
     {
         ++files;
         if (st.st_uid != ::geteuid() || st.st_flags || (st.st_mode & 07000)
-            || (!cache && (st.st_mode & 0222)) || st.st_mtime > cutoff
+            || (!cache && (st.st_mode & 0222))
             || !Writer::accepts(st.st_size) || st.st_blocks * 512 < st.st_size) return;
+        const auto age = tree == Tree::session ? incrementalCutoff : cutoff;
+        if (st.st_mtime > age || (tree != Tree::generic && st.st_ctime > age)) {
+            ++cooling;
+            return;
+        }
         if (st.st_nlink != 1) { ++shared; return; }
         if (!writable) {
             ++locked;
@@ -129,6 +195,15 @@ struct Job {
         uint64_t allocated = st.st_blocks * 512;
         if (!privateBlocks(src.fd, allocated)) { ++shared; return; }
         if (!simple(src.fd)) { ++protectedFiles; return; }
+        if (auto old = index.lookup(st)) {
+            const bool profitable = *old && *old * 100 >= allocated * percent;
+            if (!apply || !profitable) {
+                ++hits;
+                reusedBytes += allocated;
+                if (profitable) { ++passed; saved += *old; }
+                return;
+            }
+        }
         // Stage at the selected writable root if the file's own directory
         // is read-only. Only the final rename needs a directory write bit.
         Temp tmp(writable ? dir : root, apply);
@@ -141,14 +216,19 @@ struct Job {
         Writer writer(fd, *current(), st.st_size);
         Hash input;
         writer.readFrom(src.fd, [] {}, [&](std::string_view bytes) { if (apply) input(bytes); });
-        if (!writer.finish(false)) return;
+        if (!writer.finish(false)) { index.remember(st, 0); return; }
         uint64_t after = writer.estimatedBytes();
         struct stat out{};
         if (apply) {
             check(::fstat(fd, &out), "stat compressed file");
             after = out.st_blocks * 512;
         }
-        if (after >= allocated || (allocated - after) * 100 < allocated * percent) return;
+        const uint64_t benefit = after < allocated ? allocated - after : 0;
+        if (!apply) index.remember(st, benefit);
+        if (!benefit || benefit * 100 < allocated * percent) {
+            if (apply) index.remember(st, benefit);
+            return;
+        }
         if (apply) {
             if (out.st_gid != st.st_gid)
                 check(::fchown(fd, -1, st.st_gid), "preserve group");
@@ -203,12 +283,22 @@ struct Job {
         saved += allocated - after;
     }
 
-    void visit(int dir)
+    void visit(int dir, Tree tree)
     {
         struct stat parent{};
         check(::fstat(dir, &parent), "stat directory");
         if (parent.st_dev != device || parent.st_uid != ::geteuid() || (parent.st_mode & 0022))
             { ++protectedFiles; return; }
+        // Cargo locks the profile for the duration of a build. Don't create
+        // missing locks, and don't hold up a build during a read-only survey.
+        Fd lock(tree == Tree::profile && apply
+            ? ::openat(dir, ".cargo-lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) : -1);
+        if (tree == Tree::profile && apply) {
+            struct stat st{};
+            if (lock.fd < 0 || ::fstat(lock.fd, &st) || !S_ISREG(st.st_mode)
+                || st.st_uid != ::geteuid() || st.st_nlink != 1 || ::flock(lock.fd, LOCK_EX | LOCK_NB))
+                { ++busy; return; }
+        }
         std::vector<std::string> names;
         std::unique_ptr<DIR, decltype(&closedir)> entries(::fdopendir(::dup(dir)), closedir);
         if (!entries) check(-1, "open directory");
@@ -227,10 +317,13 @@ struct Job {
             struct stat st{};
             if (::fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) { ++busy; continue; }
             if (st.st_dev != device) continue;
-            if (S_ISREG(st.st_mode)) process(dir, name.c_str(), st, parent.st_mode & S_IWUSR);
+            if (S_ISREG(st.st_mode) && artifact(tree, name))
+                process(dir, name.c_str(), st, parent.st_mode & S_IWUSR, tree);
             if (S_ISDIR(st.st_mode)) {
+                auto next = subtree(tree, name);
+                if (!next) continue;
                 Fd child(::openat(dir, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-                if (child.fd >= 0) visit(child.fd);
+                if (child.fd >= 0) visit(child.fd, *next);
                 else ++busy;
             }
         }
@@ -249,15 +342,20 @@ inline int run(char **argv)
     if (std::strcmp(fs.f_fstypename,"apfs") || fs.f_bsize != 4096
         || st.st_uid != ::geteuid() || st.st_mode & 0022 || !std::strcmp(fs.f_mntonname, "/nix"))
         throw std::runtime_error("expected an owned, non-shared directory on 4 KiB APFS outside /nix");
+    const bool cargo = std::string_view(argv[9]) == "cargo";
+    if (cargo && !cargoMarker(root.fd)) throw std::runtime_error("expected Cargo target with CACHEDIR.TAG");
+    Index index(argv[11]);
     Job job{std::string_view(argv[3]) == "apply", std::string_view(argv[4]) == "cache",
-        std::string_view(argv[8]) == "unlock", root.fd, std::stoll(argv[5]), std::stoull(argv[6]), std::stoull(argv[7]), st.st_dev};
+        std::string_view(argv[8]) == "unlock", root.fd, std::stoll(argv[5]), std::stoull(argv[6]), std::stoull(argv[7]), st.st_dev, index, std::stoll(argv[10])};
     if (job.apply && job.unlock && !(st.st_mode & S_IWUSR))
         throw std::runtime_error("select a writable staging root for protected children");
     if (job.percent > 100) throw std::runtime_error("bad minimum saving");
     setenv("NIX_APFS_NAR", "1", 1);
     Session session;
-    job.visit(root.fd);
+    job.visit(root.fd, cargo ? Tree::target : Tree::generic);
+    index.finish();
     std::cout << "{\"mode\":\"" << (job.apply ? "apply" : "estimate") << "\",\"files\":" << job.files
+        << ",\"hits\":" << job.hits << ",\"reused_bytes\":" << job.reusedBytes << ",\"cooling\":" << job.cooling
         << ",\"tested\":" << job.tested << ",\"tested_bytes\":" << job.checkedBytes
         << ",\"profitable\":" << job.passed << ",\"saved_bytes\":" << job.saved
         << ",\"shared\":" << job.shared << ",\"protected\":" << job.protectedFiles

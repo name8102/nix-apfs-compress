@@ -18,6 +18,7 @@ class Compact(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir="/private/tmp")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        (self.root / "Library/Caches").mkdir(parents=True)
         self.tree = self.root / "cache"
         self.tree.mkdir(mode=0o700)
 
@@ -25,6 +26,7 @@ class Compact(unittest.TestCase):
         p = subprocess.run(
             [sys.executable, "-m", "nix_apfs_compress", "compact", root or self.tree, *args],
             capture_output=True,
+            env=dict(os.environ, HOME=str(self.root)),
             timeout=20,
         )
         if not check:
@@ -133,3 +135,73 @@ class Compact(unittest.TestCase):
             self.assertEqual(f.stat().st_mode & 0o777, 0o444)
         finally:
             sub.chmod(0o700)
+
+    def test_cargo_scope_cooling_and_build_lock(self):
+        args = ("--profile", "cargo", "--min-days", "0", "--apply")
+        self.run_tool(*args, check=False)
+        self.put("CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n")
+        self.run_tool(*args, "--cache", check=False)
+        digest = "0123456789abcdef"
+        lib = f"libdemo-{digest}.rlib"
+        new = f"debug/build/demo/{digest}/out/libdemo-{digest}.rmeta"
+        inc = "debug/incremental/tool/s-x/"
+        candidates = [new, "debug/deps/" + lib, inc + "query-cache.bin", inc + "unit.o"]
+        excluded = [
+            "other/deps/" + lib,
+            "debug/deps/libdemo.rlib",
+            "debug/build/demo/bad/out/" + lib,
+            "debug/incremental/tool/s-x-working/unit.o",
+            "debug/main",
+            "debug/deps/mydata.bin",
+            "debug/build/project/out/app.db",
+        ]
+        for name in candidates + excluded:
+            (self.tree / name).parent.mkdir(parents=True, exist_ok=True)
+            self.put(name, b"data" * 8192, 0o644)
+        self.assertEqual(self.run_tool("--profile", "cargo")["cooling"], len(candidates))
+        self.assertEqual(self.run_tool(*args)["busy"], 1)
+        with (self.tree / "debug/.cargo-lock").open("wb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual(self.run_tool(*args)["busy"], 1)
+        self.assertEqual(self.run_tool(*args)["profitable"], len(candidates))
+        for name in candidates + excluded:
+            path = self.tree / name
+            self.assertEqual(
+                bool(path.stat().st_flags & stat.UF_COMPRESSED), name in candidates
+            )
+            self.assertEqual(path.read_bytes(), b"data" * 8192)
+
+    def test_index_reuse_and_invalidation(self):
+        yes = self.put("good", b"A" * 65536)
+        no = self.put("bad", os.urandom(65536))
+        args = ("--indexed", "--min-days", "0")
+        first = self.run_tool(*args)
+        self.assertEqual((first["tested"], first["hits"]), (2, 0))
+        again = self.run_tool(*args)
+        self.assertEqual((again["tested"], again["hits"]), (0, 2))
+        self.assertEqual(again["saved_bytes"], first["saved_bytes"])
+        self.assertEqual(self.run_tool(*args, "--min-percent", "100")["profitable"], 0)
+        applied = self.run_tool(*args, "--apply")
+        self.assertEqual((applied["tested"], applied["hits"]), (1, 1))
+        self.assertEqual(yes.read_bytes(), b"A" * 65536)
+        self.assertEqual(self.run_tool(*args, "--apply")["tested"], 0)
+        st = no.stat()
+        no.chmod(0o644)
+        no.write_bytes(b"B" * st.st_size)
+        no.chmod(0o444)
+        os.utime(no, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(self.run_tool(*args, "--apply")["profitable"], 1)
+        self.assertEqual(no.read_bytes(), b"B" * st.st_size)
+
+    def test_index_does_not_bypass_privacy_or_file_checks(self):
+        a = self.put("a", b"Z" * 16384)
+        self.run_tool("--indexed")
+        apfs.clone(a, self.tree / "b")
+        result = self.run_tool("--indexed", "--apply")
+        self.assertEqual((result["hits"], result["shared"]), (0, 2))
+        state = self.root / "Library/Caches/nix-apfs-compress"
+        db = next(state.glob("*.sqlite3"))
+        db.unlink()
+        db.symlink_to(a)
+        self.run_tool("--indexed", check=False)
+        self.assertEqual(a.read_bytes(), b"Z" * 16384)

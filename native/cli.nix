@@ -3,10 +3,11 @@
   stdenv,
   python3,
   zlib,
+  sqlite,
 }:
 stdenv.mkDerivation {
   pname = "nix-apfs-compress";
-  version = "0.6.0";
+  version = "0.7.0";
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -16,10 +17,14 @@ stdenv.mkDerivation {
       ./nix35-pool.hh
       ./backfill.cc
       ./cold.hh
+      ./cold-index.hh
     ];
   };
 
-  buildInputs = [ zlib ];
+  buildInputs = [
+    zlib
+    sqlite
+  ];
   nativeBuildInputs = [ python3 ];
   buildPhase = "python3 build.py";
   installPhase = ''

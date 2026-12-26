@@ -37,6 +37,10 @@ nix-apfs-compress compact --cache ~/.cache/uv/archive-v0
 - `readonly_parent` 计数包含父目录只读的候选。估算包含它们，执行默认跳过。对于 Go 模块缓存等可再生内容，可明确加 `--unlock-parents`，以可写目录为起点，只在交换时临时为自己拥有的只读子目录加属主写权限。强制结束或断电可能留下该权限，需检查恢复。
 - 正式执行会创建新 inode，保留文件内容、属主、组、权限、创建时间和修改时间。逐文件独立回读核对 SHA-256，复查源文件后原子交换，旧读者仍看到原文件。目录修改时间、inode、ctime 会变化。文件锁是协作式的，不能防住不遵守锁的并发写入。不要处理活跃数据库、同步目录或没有备份的重要数据。中断后如有 `.apfs-compact-*`，先核对原文件和残留副本再清理。
 
+### Cargo 构建产物与增量估算
+
+`nix-apfs-compress compact --profile cargo ./target` 只估算标记目录内识别出的 Rust 库和增量文件，默认分别静置 7 和 14 天。停止构建后显式加 `--apply` 才替换。重复估算可加 `--indexed`：允许写入用户缓存中的 SQLite 索引，不修改目标树。没有后台任务，也不自动去重可写文件。见 [Cargo 策略、性能对照和克隆实验](docs/cargo.md)。
+
 ## 单独补压系统 Store
 
 [小文件实测和阈值](docs/inline.md) · [共享编码器](native/apfs-nar.hh) · [原生补压工具](native/backfill.cc)

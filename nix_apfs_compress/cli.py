@@ -7,6 +7,7 @@ import json
 import os
 import select
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import closing
@@ -83,7 +84,17 @@ def parser():
     )
     compact.add_argument("directory", type=Path)
     compact.add_argument(
-        "--min-days", type=int, default=30, help="minimum modification age in days"
+        "--min-days", type=int, help="minimum age (default 30; cargo: 7, incremental: 14)"
+    )
+    compact.add_argument(
+        "--profile",
+        choices=["cargo"],
+        help="only recognised Cargo artifacts under a tagged target directory",
+    )
+    compact.add_argument(
+        "--indexed",
+        action="store_true",
+        help="memoize encoder outcomes in the user cache, even during estimates",
     )
     compact.add_argument("--min-percent", type=int, default=10)
     compact.add_argument("--limit", type=positive, help="maximum files to encode")
@@ -121,6 +132,25 @@ def parser():
     return p
 
 
+def compact_index(root):
+    # Version the memo independently of the Store migration policy. Change the
+    # namespace when the codec, batch size or block accounting changes.
+    directory = Path.home() / "Library/Caches/nix-apfs-compress"
+    if directory.is_relative_to(root):
+        raise Invalid("the index must be outside the selected tree")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    st = directory.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise Invalid("expected private compact index directory")
+    st = root.lstat()
+    path = directory / f"cold-v1-{st.st_dev}-{st.st_ino}.sqlite3"
+    if os.path.lexists(path):
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+            raise Invalid("unsafe compact index")
+    return path
+
+
 def compact(args):
     if sys.platform != "darwin" or os.geteuid() == 0:
         raise Invalid("compact requires an unprivileged macOS user")
@@ -132,19 +162,29 @@ def compact(args):
         or any(part == ".git" or part.endswith(".app") for part in root.parts)
     ):
         raise Invalid("select an explicit directory outside the Nix Store")
-    if not 0 <= args.min_days <= 36500:
+    cargo = args.profile == "cargo"
+    if cargo and (args.cache or args.unlock_parents):
+        raise Invalid(
+            "cargo already selects writable artifacts; no --cache or --unlock-parents"
+        )
+    days = args.min_days if args.min_days is not None else (7 if cargo else 30)
+    if not 0 <= days <= 36500:
         raise Invalid("min-days must be between 0 and 36500")
     policy = Policy(min_percent=args.min_percent)
+    now = int(time.time())
     command = [
         apfs.encoder(),
         "compact",
         root,
         "apply" if args.apply else "estimate",
-        "cache" if args.cache else "readonly",
-        str(int(time.time()) - 86400 * args.min_days),
+        "cache" if args.cache or cargo else "readonly",
+        str(now - 86400 * days),
         str(args.limit or 0),
         str(policy.min_percent),
         "unlock" if args.unlock_parents else "keep",
+        args.profile or "generic",
+        str(now - 86400 * (14 if args.min_days is None else days)),
+        compact_index(root) if args.indexed else "",
     ]
     result = json.loads(apfs.run_tool(command, Path("/private/tmp")))
     emit(directory=str(root), **result)
