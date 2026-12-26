@@ -103,7 +103,13 @@ def parser():
         action="store_true",
         help="include writable files only in a quiescent, disposable cache",
     )
-    compact.add_argument(
+    mode = compact.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--probe-metadata",
+        action="store_true",
+        help="create and discard empty staging files to check metadata; never replace sources",
+    )
+    mode.add_argument(
         "--apply",
         action="store_true",
         help="replace verified files in place; stop writers first",
@@ -176,7 +182,7 @@ def compact(args):
         apfs.encoder(),
         "compact",
         root,
-        "apply" if args.apply else "estimate",
+        "apply" if args.apply else "probe" if args.probe_metadata else "estimate",
         "cache" if args.cache or cargo else "readonly",
         str(now - 86400 * days),
         str(args.limit or 0),

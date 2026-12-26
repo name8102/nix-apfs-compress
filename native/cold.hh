@@ -45,30 +45,47 @@ inline bool privateBlocks(int fd, uint64_t allocated)
         && result.bytes >= allocated;
 }
 
-inline bool simple(int fd)
+// Do not remove system-assigned labels, even on a new staging inode.
+enum class Metadata { simple, acl, macl, extra, error };
+
+inline Metadata metadata(int fd)
 {
     auto acl = ::acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
     if (acl) {
         acl_entry_t entry;
-        bool present = ::acl_get_entry(acl, ACL_FIRST_ENTRY, &entry) == 0;
+        int rc = ::acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+        int err = errno;
         ::acl_free(acl);
-        if (present) return false;
-    } else if (errno != ENOENT) return false;
-    constexpr char key[] = "com.apple.provenance";
-    char names[sizeof(key)]{};
+        if (!rc) return Metadata::acl;
+        if (err != ENOENT) return Metadata::error;
+    } else if (errno != ENOENT) return Metadata::error;
+    char names[512];
     auto n = ::flistxattr(fd, names, sizeof(names), 0);
-    return !n || (n == sizeof(key) && !std::memcmp(names, key, sizeof(key)));
+    if (n < 0) return errno == ERANGE ? Metadata::extra : Metadata::error;
+    bool extra = false;
+    for (ssize_t i = 0; i < n;) {
+        auto len = ::strnlen(names+i, n-i);
+        if (len == static_cast<size_t>(n-i)) return Metadata::error;
+        std::string_view name(names+i, len);
+        if (name == "com.apple.macl") return Metadata::macl;
+        if (name != "com.apple.provenance") extra = true;
+        i += len + 1;
+    }
+    return extra ? Metadata::extra : Metadata::simple;
 }
 
-inline bool provenance(int a, int b)
+enum class Origin { same, different, error };
+
+inline Origin provenance(int a, int b)
 {
     constexpr auto key = "com.apple.provenance";
     char x[128], y[128];
     auto n = ::fgetxattr(a, key, x, sizeof(x), 0, 0);
-    bool absent = n < 0 && errno == ENOATTR;
+    if (n < 0 && errno != ENOATTR) return Origin::error;
     auto m = ::fgetxattr(b, key, y, sizeof(y), 0, 0);
-    if (n < 0) return absent && m < 0 && errno == ENOATTR;
-    return n == m && !std::memcmp(x, y, n);
+    if (m < 0 && errno != ENOATTR) return Origin::error;
+    if (n != m || (n > 0 && std::memcmp(x, y, n))) return Origin::different;
+    return Origin::same;
 }
 
 struct Hash {
@@ -86,15 +103,56 @@ struct Hash {
     }
 };
 
+inline std::string temporaryName()
+{
+    return ".apfs-compact-" + std::to_string(::arc4random()) + "-" + std::to_string(::arc4random());
+}
+
+// Create one private directory on the selected volume, outside the candidate
+// subtrees. Sibling files in existing directories can acquire additional MACLs.
+// Never strip a label or treat a labelled source as an ordinary cache file.
+struct Workspace {
+    int root;
+    std::string name;
+    Fd dir{-1};
+
+    explicit Workspace(int root) : root(root) {}
+    Workspace(const Workspace &) = delete;
+
+    int open()
+    {
+        if (dir.fd >= 0) return dir.fd;
+        name = temporaryName();
+        check(::mkdirat(root, name.c_str(), 0700), "create private staging directory");
+        dir.fd = ::openat(root, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        check(dir.fd, "open private staging directory");
+        struct stat st{};
+        check(::fstat(dir.fd, &st), "stat private staging directory");
+        if (st.st_uid != ::geteuid() || (st.st_mode & 0777) != 0700)
+            throw std::runtime_error("unsafe staging directory");
+        return dir.fd;
+    }
+
+    ~Workspace()
+    {
+        // Never recursively clean up: a failed exchange may retain the original.
+        struct stat ours{}, current{};
+        if (dir.fd >= 0 && !::fstat(dir.fd, &ours)
+            && !::fstatat(root, name.c_str(), &current, AT_SYMLINK_NOFOLLOW)
+            && ours.st_ino == current.st_ino && ours.st_dev == current.st_dev)
+            ::unlinkat(root, name.c_str(), AT_REMOVEDIR);
+    }
+};
+
 struct Temp {
     int parent;
-    std::string name = ".apfs-compact-" + std::to_string(::arc4random()) + "-" + std::to_string(::arc4random());
+    std::string name = temporaryName();
     Fd out;
     bool discard = false;
-    Temp(int dir, bool apply) : parent(dir), out(apply ? ::openat(dir, name.c_str(),
+    Temp(int dir, bool create) : parent(dir), out(create ? ::openat(dir, name.c_str(),
         O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600) : -1)
     {
-        if (apply) {
+        if (create) {
             check(out.fd, "create private compressed file");
             discard = true;
         }
@@ -160,15 +218,47 @@ inline bool cargoMarker(int dir)
 }
 
 struct Job {
-    bool apply, cache, unlock;
+    bool apply, probe, cache, unlock;
     int root;
     time_t cutoff;
     uint64_t limit, percent;
     dev_t device;
     Index &index;
+    Workspace &workspace;
+    bool rootWritable;
     time_t incrementalCutoff;
     uint64_t hits=0, reusedBytes=0, cooling=0;
     uint64_t files=0, tested=0, passed=0, saved=0, checkedBytes=0, shared=0, protectedFiles=0, busy=0, locked=0;
+
+    uint64_t sourceMeta=0, stageMeta=0, macl=0, originMismatch=0, metadataErrors=0, parentMeta=0;
+    uint64_t blockedEstimate=0, probes=0;
+
+    bool compatible(int src, int fd)
+    {
+        auto kind = metadata(fd);
+        if (kind != Metadata::simple) {
+            ++stageMeta;
+            if (kind == Metadata::macl) ++macl;
+            if (kind == Metadata::error) ++metadataErrors;
+        } else {
+            auto match = provenance(src, fd);
+            if (match == Origin::same) return true;
+            if (match == Origin::different) ++originMismatch;
+            else ++metadataErrors;
+        }
+        ++protectedFiles;
+        return false;
+    }
+
+    bool canUnlock(int dir, struct stat &parent)
+    {
+        check(::fstat(dir, &parent), "stat protected directory");
+        if (parent.st_uid == ::geteuid() && !(parent.st_mode & 07222)
+            && !parent.st_flags && metadata(dir) == Metadata::simple) return true;
+        ++parentMeta;
+        ++protectedFiles;
+        return false;
+    }
 
     bool full() const { return limit && tested >= limit; }
 
@@ -186,29 +276,49 @@ struct Job {
         if (st.st_nlink != 1) { ++shared; return; }
         if (!writable) {
             ++locked;
-            if (apply && (!unlock || dir == root)) return;
+            if ((apply || probe) && (!unlock || dir == root)) return;
+            struct stat parent{};
+            if (probe && !canUnlock(dir, parent)) return;
         }
         Fd src(::openat(dir, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
         struct stat now{};
-        if (src.fd < 0 || (apply && ::flock(src.fd, LOCK_EX | LOCK_NB))
+        if (src.fd < 0 || ((apply || probe) && ::flock(src.fd, LOCK_EX | LOCK_NB))
             || ::fstat(src.fd, &now) || !same(st, now)) { ++busy; return; }
         uint64_t allocated = st.st_blocks * 512;
         if (!privateBlocks(src.fd, allocated)) { ++shared; return; }
-        if (!simple(src.fd)) { ++protectedFiles; return; }
-        if (auto old = index.lookup(st)) {
-            const bool profitable = *old && *old * 100 >= allocated * percent;
-            if (!apply || !profitable) {
-                ++hits;
-                reusedBytes += allocated;
-                if (profitable) { ++passed; saved += *old; }
+        auto source = metadata(src.fd);
+        if (source != Metadata::simple) {
+            if (source == Metadata::error) ++metadataErrors;
+            ++sourceMeta;
+            ++protectedFiles;
+            return;
+        }
+        auto old = index.lookup(st);
+        if (old && (!*old || *old * 100 < allocated * percent)) {
+            ++hits;
+            reusedBytes += allocated;
+            return;
+        }
+        // A positive memo only describes the codec. The directory and creating
+        // process can give today's replacement different labels from yesterday's.
+        // Keep support for writable descendants of a read-only root.
+        int stage = (apply || probe) && rootWritable ? workspace.open() : dir;
+        Temp tmp(stage, apply || probe);
+        if (apply || probe) {
+            ++probes;
+            if (!compatible(src.fd, tmp.out.fd)) {
+                blockedEstimate += old.value_or(0);
                 return;
             }
         }
-        // Stage at the selected writable root if the file's own directory
-        // is read-only. Only the final rename needs a directory write bit.
-        Temp tmp(writable ? dir : root, apply);
-        int fd = tmp.out.fd;
-        if (apply && (!simple(fd) || !provenance(src.fd, fd))) { ++protectedFiles; return; }
+        if (old && !apply) {
+            ++hits;
+            reusedBytes += allocated;
+            ++passed;
+            saved += *old;
+            return;
+        }
+        int fd = apply ? tmp.out.fd : -1;
         ++tested;
         checkedBytes += allocated;
         // Reuse the encoder pool across files, not the Store inode bookkeeping.
@@ -260,11 +370,13 @@ struct Job {
                 ++busy;
                 return;
             }
+            if (!compatible(src.fd, fd)) {
+                blockedEstimate += benefit;
+                return;
+            }
             struct stat parent{};
             if (!writable) {
-                check(::fstat(dir, &parent), "stat protected directory");
-                if (parent.st_uid != ::geteuid() || (parent.st_mode & 07222)
-                    || parent.st_flags || !simple(dir)) { ++protectedFiles; return; }
+                if (!canUnlock(dir, parent)) return;
                 check(::fchmod(dir, (parent.st_mode & 0777) | S_IWUSR), "unlock owned directory");
             }
             const int rc = ::renameatx_np(tmp.parent, tmp.name.c_str(), dir, name, RENAME_SWAP);
@@ -275,8 +387,10 @@ struct Job {
                 check(::fchmod(dir, parent.st_mode & 0777), "restore directory permissions");
             if (rc) throw std::system_error(savedError, std::generic_category(), "swap compressed file");
             if (::fstatat(tmp.parent, tmp.name.c_str(), &now, AT_SYMLINK_NOFOLLOW) || !same(st, now)
-                || ::fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) || !same(out, now))
-                throw std::runtime_error("unexpected swap; inspect retained " + tmp.name);
+                || ::fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) || !same(out, now)
+                || metadata(fd) != Metadata::simple || provenance(src.fd, fd) != Origin::same)
+                throw std::runtime_error("unexpected swap; inspect retained "
+                    + (rootWritable ? workspace.name + "/" : "") + tmp.name);
             check(::unlinkat(tmp.parent, tmp.name.c_str(), 0), "retire verified original");
         }
         ++passed;
@@ -290,10 +404,10 @@ struct Job {
         if (parent.st_dev != device || parent.st_uid != ::geteuid() || (parent.st_mode & 0022))
             { ++protectedFiles; return; }
         // Cargo locks the profile for the duration of a build. Don't create
-        // missing locks, and don't hold up a build during a read-only survey.
-        Fd lock(tree == Tree::profile && apply
+        // missing locks. Pure in-memory estimates do not take the lock.
+        Fd lock(tree == Tree::profile && (apply || probe)
             ? ::openat(dir, ".cargo-lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) : -1);
-        if (tree == Tree::profile && apply) {
+        if (tree == Tree::profile && (apply || probe)) {
             struct stat st{};
             if (lock.fd < 0 || ::fstat(lock.fd, &st) || !S_ISREG(st.st_mode)
                 || st.st_uid != ::geteuid() || st.st_nlink != 1 || ::flock(lock.fd, LOCK_EX | LOCK_NB))
@@ -345,16 +459,26 @@ inline int run(char **argv)
     const bool cargo = std::string_view(argv[9]) == "cargo";
     if (cargo && !cargoMarker(root.fd)) throw std::runtime_error("expected Cargo target with CACHEDIR.TAG");
     Index index(argv[11]);
-    Job job{std::string_view(argv[3]) == "apply", std::string_view(argv[4]) == "cache",
-        std::string_view(argv[8]) == "unlock", root.fd, std::stoll(argv[5]), std::stoull(argv[6]), std::stoull(argv[7]), st.st_dev, index, std::stoll(argv[10])};
-    if (job.apply && job.unlock && !(st.st_mode & S_IWUSR))
+    Workspace workspace(root.fd);
+    const std::string_view mode(argv[3]);
+    if (mode != "apply" && mode != "probe" && mode != "estimate")
+        throw std::runtime_error("unexpected compact mode");
+    Job job{mode == "apply", mode == "probe", std::string_view(argv[4]) == "cache",
+        std::string_view(argv[8]) == "unlock", root.fd, std::stoll(argv[5]), std::stoull(argv[6]), std::stoull(argv[7]), st.st_dev, index, workspace, bool(st.st_mode & S_IWUSR), std::stoll(argv[10])};
+    if ((job.apply || job.probe) && job.unlock && !(st.st_mode & S_IWUSR))
         throw std::runtime_error("select a writable staging root for protected children");
     if (job.percent > 100) throw std::runtime_error("bad minimum saving");
     setenv("NIX_APFS_NAR", "1", 1);
     Session session;
     job.visit(root.fd, cargo ? Tree::target : Tree::generic);
     index.finish();
-    std::cout << "{\"mode\":\"" << (job.apply ? "apply" : "estimate") << "\",\"files\":" << job.files
+    std::cout << "{\"mode\":\"" << mode << "\",\"files\":" << job.files
+        << ",\"metadata_checked\":" << (job.apply || job.probe ? "true" : "false")
+        << ",\"probed\":" << job.probes << ",\"source_metadata\":" << job.sourceMeta
+        << ",\"staging_metadata\":" << job.stageMeta << ",\"staging_macl\":" << job.macl
+        << ",\"provenance_mismatch\":" << job.originMismatch
+        << ",\"metadata_errors\":" << job.metadataErrors << ",\"parent_metadata\":" << job.parentMeta
+        << ",\"blocked_estimate_bytes\":" << job.blockedEstimate
         << ",\"hits\":" << job.hits << ",\"reused_bytes\":" << job.reusedBytes << ",\"cooling\":" << job.cooling
         << ",\"tested\":" << job.tested << ",\"tested_bytes\":" << job.checkedBytes
         << ",\"profitable\":" << job.passed << ",\"saved_bytes\":" << job.saved
