@@ -365,7 +365,7 @@ echo "$out" > "$out/self"'''
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--client", default="/run/current-system/sw")
+    parser.add_argument("--client", default=os.environ.get("NIX_APFS_STOCK", "/run/current-system/sw"))
     parser.add_argument("--binary", default="build/nix35/patched")
     parser.add_argument("--stock", action="store_true")
     opts = parser.parse_args()

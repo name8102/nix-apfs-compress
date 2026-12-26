@@ -6,7 +6,7 @@ from nix_apfs_compress.store import identity
 from tests.support import lab
 
 
-@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Lix required")
+@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Nix required")
 class Integration(unittest.TestCase):
     def test_incremental(self):
         with lab() as t:

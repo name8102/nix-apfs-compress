@@ -1,4 +1,4 @@
-"""Read Lix's catalogue and cooperate with its existing locks."""
+"""Read Nix's catalogue and cooperate with its existing locks."""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ def owned_dir(p, private=False):
 
 @contextmanager
 def lock(path: Path, *, shared=False, path_lock=False):
-    """A Lix waiter can wake on an unlinked, stale lock file. Never trust that fd."""
+    """A Nix waiter can wake on an unlinked, stale lock file. Never trust that fd."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         s = os.fstat(fd)
@@ -103,7 +103,7 @@ class Store:
             if p.resolve(strict=True) != p:
                 raise Invalid(f"Indirect path: {p}")
         if not self.dir.is_dir() or not self.db.is_file():
-            raise Invalid("Not a local Lix store")
+            raise Invalid("Not a local Nix store")
 
     def prepare(self):
         # Interactive commands always use a private, user-owned store.

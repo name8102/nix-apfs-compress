@@ -16,7 +16,7 @@ from pathlib import Path
 
 from test_nix35 import environment
 
-STOCK = Path("/run/current-system/sw").resolve()
+STOCK = Path(os.environ.get("NIX_APFS_STOCK", "/run/current-system/sw")).resolve()
 PROJECT = Path(__file__).resolve().parents[1]
 MEASURE = PROJECT / "build/nix35/measure"
 
@@ -31,9 +31,9 @@ def run(cmd, env, *, expect=True, timeout=150):
 def packages():
     result = []
     for program in (
-        f"/etc/profiles/per-user/{Path.home().name}/bin/jq",
-        f"/etc/profiles/per-user/{Path.home().name}/bin/rg",
-        "/run/current-system/sw/bin/nix",
+        os.environ.get("NIX_APFS_JQ", f"/etc/profiles/per-user/{Path.home().name}/bin/jq"),
+        os.environ.get("NIX_APFS_RG", f"/etc/profiles/per-user/{Path.home().name}/bin/rg"),
+        STOCK / "bin/nix",
     ):
         exe = Path(program).resolve(strict=True)
         assert exe.parts[:3] == ("/", "nix", "store")

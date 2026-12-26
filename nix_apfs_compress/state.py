@@ -1,4 +1,4 @@
-"""Private job database. Lix's own sqlite database is never written."""
+"""Private job database. Nix's own sqlite database is never written."""
 
 import json
 import sqlite3

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import subprocess
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -34,6 +35,10 @@ def build():
     with tmp.open("wb") as f:
         f.write(b"#!/usr/bin/env python3\n")
         with zipfile.ZipFile(f, "w") as archive:
+            version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+            archive.writestr(
+                zipfile.ZipInfo("nix_apfs_compress/_version.py"), f"VERSION = {version!r}\n"
+            )
             for src in sorted((root / "nix_apfs_compress").glob("*.py")):
                 info = zipfile.ZipInfo(src.relative_to(root).as_posix())
                 archive.writestr(info, src.read_bytes())

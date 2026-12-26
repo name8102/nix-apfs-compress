@@ -28,7 +28,7 @@ def read_until(proc, key):
     raise AssertionError(f"No CLI event containing {key}")
 
 
-@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Lix required")
+@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Nix required")
 class CLI(unittest.TestCase):
     def test_watch_new_only_restart(self):
         with lab() as t:

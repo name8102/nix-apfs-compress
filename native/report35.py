@@ -45,6 +45,21 @@ def summarize(bench, stress):
         scale = 1 if name in ("seconds", "cpu", "workers") else MIB
         return f"{median(r[name] for r in rs) / scale:.4f}"
 
+    # Compare paired workloads, not absolute timings from another Mac.
+    for mode in ("local", "daemon"):
+
+        def ratio(field, mode=mode):
+            def value(width):
+                return median(r[field] for r in groups[mode, width] if r["trial"])
+
+            return value(8) / value(0)
+
+        allocation = ratio("allocated")
+        elapsed = ratio("seconds")
+        print(f"{mode}: allocation {allocation:.1%} of stock, elapsed {elapsed:.2f}x")
+        if allocation > 0.60 or elapsed > (3.0 if mode == "local" else 2.0):
+            raise RuntimeError(f"{mode} regression: repeat on an idle host and investigate")
+
     columns = ["seconds", "cpu", "allocated", "read", "write", "logicalWrites", "peak"]
     print("Single client (trial 0 omitted), seconds and MiB")
     print("mode width n", *columns)

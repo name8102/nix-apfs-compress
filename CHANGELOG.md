@@ -1,0 +1,23 @@
+# Changes
+
+## 0.9.0rc1 — private candidate
+
+Combines the planned 0.8 integration and 0.9 distribution work. No separate
+0.8 release is required.
+
+- Added a pinned flake, standalone CLI, opt-in nix-darwin module and
+  independent automatic deduplication option. **Migration:** replace raw
+  module imports and set `services.nix-apfs-compress.enable = true`.
+- Added inode-aware read-only inventory, redacted diagnostics and a bounded
+  development cache profile. No scheduled service or automatic migration.
+- Added patch consistency, real Darwin enable/disable builds, recovery tests,
+  benchmark guardrails and private artifact packaging. Retired legacy Lix
+  and Nix 2.28 prototype patches and their benchmark harnesses.
+- Original work is MIT; upstream Nix code is [listed separately](NOTICE.md).
+  See [performance and limitations](docs/benchmarks.md).
+
+## 0.7.2
+
+Seven-day cooling for eligible Cargo libraries and incremental artifacts.
+Includes adaptive file placement, staged metadata checks, streaming NAR
+compression, verified backfill and Nix hard-link repacking.

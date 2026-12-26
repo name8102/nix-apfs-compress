@@ -14,7 +14,7 @@ from nix_apfs_compress.store import Busy, Store, identity, lock
 from tests.support import lab
 
 
-@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Lix required")
+@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Nix required")
 class Races(unittest.TestCase):
     def test_lock_contention(self):
         with lab() as t, worker(t.store) as w:

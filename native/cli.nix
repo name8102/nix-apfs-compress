@@ -7,11 +7,12 @@
 }:
 stdenv.mkDerivation {
   pname = "nix-apfs-compress";
-  version = "0.7.2";
+  version = (builtins.fromTOML (builtins.readFile ../pyproject.toml)).project.version;
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../build.py
+      ../pyproject.toml
       ../nix_apfs_compress
       ./apfs-nar.hh
       ./nix35-pool.hh
@@ -41,5 +42,9 @@ stdenv.mkDerivation {
     "$out/bin/nix-apfs-compress" --help
     test -x "$out/libexec/apfs-pack"
   '';
-  meta.platforms = lib.platforms.darwin;
+  meta = {
+    platforms = lib.platforms.darwin;
+    mainProgram = "nix-apfs-compress";
+    license = lib.licenses.mit;
+  };
 }

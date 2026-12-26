@@ -1,4 +1,4 @@
-"""Darwin multi-user policy. A service may process only canonical Lix objects."""
+"""Darwin multi-user policy. A service may process only canonical Nix objects."""
 
 from __future__ import annotations
 

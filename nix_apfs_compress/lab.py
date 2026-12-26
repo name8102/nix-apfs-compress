@@ -1,4 +1,4 @@
-"""All mutating commands in tests address a fresh, explicitly rooted Lix store."""
+"""All mutating commands in tests address a fresh, explicitly rooted Nix store."""
 
 import os
 import subprocess

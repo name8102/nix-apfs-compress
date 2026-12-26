@@ -7,7 +7,8 @@ test "$(id -u)" != 0
 export PYTHONDONTWRITEBYTECODE=1
 out=build/nix35
 mkdir -p "$out"
-bin=$out/patched
+bin=${NIX_APFS_TEST_PACKAGE:-$out/patched}
+stock=${NIX_APFS_STOCK:-/run/current-system/sw}
 system=
 uids=0
 bench=0
@@ -22,7 +23,7 @@ while [ "$#" -gt 0 ]; do
 done
 test -x "$bin/bin/nix-daemon"
 "$bin/bin/nix" --version | grep -Eq '^nix \(Nix\) 2\.35\.'
-/run/current-system/sw/bin/nix --version | grep -Eq '^nix \(Nix\) 2\.35\.'
+"$stock/bin/nix" --version | grep -Eq '^nix \(Nix\) 2\.35\.'
 python3 -B -c 'import sys; assert sys.version_info >= (3,11) and __debug__'
 cc -Wall -Wextra -Werror -O2 native/measure.c -o "$out/measure"
 cc -Wall -Wextra -Werror -O2 native/worker-memory.c -o "$out/worker-memory"
@@ -31,11 +32,13 @@ for sanitizer in thread address,undefined; do
         native/check-pool.cc -o "$out/pool-$sanitizer"
     "$out/pool-$sanitizer"
 done
-python3 -B native/test_nix35.py --stock --binary /run/current-system/sw
+c++ -std=c++20 -O2 -Wall -Wextra -Werror native/check-writer.cc -lcompression -lz -o "$out/writer"
+"$out/writer"
+python3 -B native/test_nix35.py --stock --binary "$stock"
 python3 -B native/test_nix35.py --binary "$bin"
 python3 -B native/edge35.py "$bin"
 python3 -B build.py
-NIX_APFS_TEST_PACKAGE="$bin" python3 -B -m unittest tests.test_links tests.test_cold
+NIX_APFS_TEST_PACKAGE="$bin" python3 -B -m unittest discover
 python3 -B native/fault35.py "$bin"
 if [ -n "$system" ]; then
     python3 -B native/launch35.py "$bin" "$system"

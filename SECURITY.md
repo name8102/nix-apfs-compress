@@ -1,0 +1,41 @@
+# Safety and private reports
+
+The current 0.9 candidate is the only maintained line. Report suspected
+integrity failures privately to the maintainer through the channel used to
+obtain access. Use GitHub's private vulnerability form only if it is enabled.
+Do not open a public issue containing sensitive paths, logs or reproducing data.
+Share the revision, redacted `doctor` output and a disposable reproducer.
+Never include tokens, full launchd environments, Nix configuration or key files.
+
+## Boundaries
+
+- Keep normal Nix signature and trust policy. Only the system-installed Nix
+  package is suitable for privileged work. Do not run code from a writable
+  checkout, an archive, or an unreviewed fork with sudo.
+- Backfill uses a private same-volume clone and journal. It checks permissions,
+  NAR hashes and identities before replacing a registered path. Repacking an
+  anchor and the subsequent Nix relink are separate steps. Do not delete the
+  journal, hand-edit the Store, run concurrent maintenance or assume power-loss
+  atomicity across APFS and SQLite.
+- Cold compaction is per file, not a transaction over the tree. It changes
+  inode, ctime and directory timestamps. Open-file snapshots, advisory locks
+  and identity checks cannot stop a non-cooperating writer. Stop builds,
+  editors and package managers. Do not select live databases, sync roots or
+  irreplaceable files. Never strip ACLs, provenance, MAC labels or quarantine
+  to make an estimate achievable.
+- Explicit parent unlocking may leave owner-write permission after a crash.
+  Inspect affected directories before resuming. A leftover `.apfs-compact-*`
+  workspace can contain an original file; compare copies before cleanup.
+
+## Recovery
+
+Stop the affected operation. Preserve the failing output and free space
+outside the affected tree. For Store jobs, retry the same command with the
+same version to reconcile the journal. If integrity is uncertain, stop
+maintenance, switch to a known-good daemon, and use
+`nix store verify --no-trust /nix/store/HASH-name` to check contents against
+the local registration. This is not a signature check. Restore damaged
+objects from trusted substitutes or rebuild them; preserve evidence first.
+After cold-file failures, inspect the original, regenerate disposable caches
+or restore from a known-good backup. Tests cover process interruption and
+a full disposable APFS volume, not sudden power loss or hardware failure.

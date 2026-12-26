@@ -19,6 +19,8 @@ RENAME_SWAP = 0x2
 RENAME_EXCL = 0x4
 CLONE_NOFOLLOW = 0x1
 DEFAULT_BIN = Path("/nix/var/nix/profiles/default/bin")
+if os.geteuid() and "NIX_APFS_STOCK" in os.environ:
+    DEFAULT_BIN = Path(os.environ["NIX_APFS_STOCK"]) / "bin"
 
 
 class Skip(RuntimeError):
@@ -207,7 +209,7 @@ def restore_metadata(original, dst, *, system=False):
         s = p.lstat()
         if s.st_mode != meta.mode:
             raise Invalid(f"mode changed: {name}")
-        # Only touch our private, never-published copy. Lix uses wheel and nixbld.
+        # Only touch our private, never-published copy. Nix uses wheel and nixbld.
         if system and (s.st_uid, s.st_gid) != (meta.uid, meta.gid):
             if s.st_uid != 0 or meta.uid != 0:
                 raise Invalid("Unexpected staged owner")

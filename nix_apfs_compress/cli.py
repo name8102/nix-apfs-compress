@@ -13,7 +13,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import apfs
+from . import VERSION, apfs, insight
 from .engine import Policy, worker
 from .lab import lab
 from .store import Busy, Invalid, Store
@@ -31,7 +31,15 @@ def positive(n):
 
 def parser():
     p = argparse.ArgumentParser(prog="nix-apfs-compress", description=__doc__)
+    p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     commands = p.add_subparsers(dest="command", required=True)
+    commands.add_parser("doctor", help="Show redacted platform and daemon diagnostics")
+    analyze = commands.add_parser(
+        "analyze", help="Count blocks once per inode without encoding or writing"
+    )
+    analyze.add_argument(
+        "directories", nargs="*", type=Path, help="default: Store and known development caches"
+    )
     for name, help_text in [
         ("plan", "List registered paths by NAR size, read only"),
         ("preview", "Measure on disposable copies of named packages"),
@@ -82,14 +90,14 @@ def parser():
     compact = commands.add_parser(
         "compact", help="Estimate APFS savings on cold files outside Nix; no writes by default"
     )
-    compact.add_argument("directory", type=Path)
+    compact.add_argument("directory", nargs="?", type=Path)
     compact.add_argument(
         "--min-days", type=int, help="minimum age in days (default 30; cargo: 7)"
     )
     compact.add_argument(
         "--profile",
-        choices=["cargo"],
-        help="only recognised Cargo artifacts under a tagged target directory",
+        choices=["cargo", "development"],
+        help="tagged Cargo target or known development caches (omit directory)",
     )
     compact.add_argument(
         "--indexed",
@@ -160,6 +168,46 @@ def compact_index(root):
 def compact(args):
     if sys.platform != "darwin" or os.geteuid() == 0:
         raise Invalid("compact requires an unprivileged macOS user")
+    if args.profile == "development":
+        if args.directory is not None or args.cache:
+            raise Invalid("development selects its own directories and write policy")
+        remaining = args.limit
+        saved = processed = busy = 0
+        active = insight.open_paths()
+        for root, cache, unlock in insight.development(Path.home()):
+            if insight.is_open(root, active):
+                emit(directory=str(root), status="busy")
+                busy += 1
+                continue
+            selected = argparse.Namespace(**vars(args))
+            selected.directory = root
+            selected.profile = None
+            selected.cache = cache
+            selected.unlock_parents = unlock and args.unlock_parents
+            selected.limit = remaining
+            row = compact_tree(selected)
+            processed += 1
+            saved += row["saved_bytes"]
+            if remaining:
+                remaining -= row["tested"]
+                if remaining == 0:
+                    break
+        emit(
+            summary={
+                "directories": processed,
+                "busy_directories": busy,
+                "saved_bytes": saved,
+                "applied": args.apply,
+            }
+        )
+        return 75 if busy and args.apply else 0
+    if args.directory is None:
+        raise Invalid("select a directory or use --profile development")
+    compact_tree(args)
+    return 0
+
+
+def compact_tree(args):
     root = Path(os.path.abspath(args.directory))
     if (
         root == Path.home()
@@ -193,6 +241,7 @@ def compact(args):
     ]
     result = json.loads(apfs.run_tool(command, Path("/private/tmp")))
     emit(directory=str(root), **result)
+    return result
 
 
 def plan(args):
@@ -308,6 +357,13 @@ def watch(w, args):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "doctor":
+            emit(version=VERSION, **insight.doctor())
+            return 0
+        if args.command == "analyze":
+            for row in insight.analyze(args.directories):
+                emit(**row)
+            return int(bool(row["total"].get("errors")))
         if args.command == "compact":
             return compact(args)
         if args.command == "repack-links":

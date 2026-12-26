@@ -32,7 +32,7 @@ def kill_at(root, point):
         list(w.cycle(full=True))
 
 
-@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Lix required")
+@unittest.skipUnless(sys.platform == "darwin", "macOS APFS and Nix required")
 class Recovery(unittest.TestCase):
     def check(self, t, action):
         with worker(t.store) as w:
