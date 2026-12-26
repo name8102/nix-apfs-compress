@@ -62,7 +62,15 @@ inline void compressFile(const std::filesystem::path & path, int stage, const st
     AutoCloseFD dst{::openat(stage, "compressed", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
     if (!dst) throw SysError("creating APFS output file");
     auto writer = sameProvenance(src.get(), dst.get()) ? Writer::start(dst.get(), st.st_size) : nullptr;
-    if (!writer || !writer->fromFile(src.get(), [] { checkInterrupt(); })) {
+    FileKey key;
+    if (writer) {
+        key.executable = st.st_mode & S_IXUSR;
+        key.begin(st.st_size);
+        writer->readFrom(src.get(), [] { checkInterrupt(); }, key);
+        key.finish();
+        key.remember(st);
+    }
+    if (!writer || (writer->buffered() && key.existing()) || !writer->finish(false)) {
         check(::unlinkat(stage, "compressed", 0), "removing unused APFS output");
         return;
     }
@@ -73,6 +81,7 @@ inline void compressFile(const std::filesystem::path & path, int stage, const st
         check(::unlinkat(stage, "compressed", 0), "removing unprofitable APFS output");
         return;
     }
+    key.remember(newSt);
     if (newSt.st_gid != st.st_gid)
         check(::fchown(dst.get(), st.st_uid, st.st_gid), "set APFS output group");
     check(::fchmod(dst.get(), st.st_mode & 0777), "set APFS output mode");

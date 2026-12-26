@@ -1,0 +1,132 @@
+#pragma once
+#ifdef __APPLE__
+#include "apfs-nar.hh"
+#include "nix/util/archive.hh"
+#include "nix/util/hash.hh"
+#include "nix/util/file-system.hh"
+#include <fcntl.h>
+#include <map>
+
+namespace nix::apfsNar {
+
+// Never share a hash across imports. Only publish this index to the optimiser
+// after independent NAR readback has verified the actual staged bytes.
+struct LinkIndex {
+    struct Entry { uint64_t size; bool executable; Hash hash; };
+    std::map<std::pair<dev_t, ino_t>, Entry> files;
+    const std::filesystem::path & directory;
+    bool verified = false;
+    size_t hits = 0, linked = 0;
+
+    LinkIndex(const std::filesystem::path & dir, bool enabled) : directory(dir)
+    {
+        if (enabled && current()) current()->links = this;
+    }
+    ~LinkIndex()
+    {
+        if (!current() || current()->links != this) return;
+        current()->links = nullptr;
+        if (std::getenv("NIX_APFS_NAR_STATS"))
+            std::fprintf(stderr,"APFS_LINKS reused=%zu linked=%zu\n", hits, linked);
+    }
+
+    static std::optional<Hash> lookup(const struct stat & st)
+    {
+        auto * index = current() ? current()->links : nullptr;
+        if (!index || !index->verified || !S_ISREG(st.st_mode)) return {};
+        auto it = index->files.find({st.st_dev, st.st_ino});
+        if (it == index->files.end() || it->second.size != uint64_t(st.st_size)
+            || it->second.executable != bool(st.st_mode & S_IXUSR)) return {};
+        ++index->hits;
+        return it->second.hash;
+    }
+};
+
+struct FileKey {
+    std::optional<HashSink> sink;
+    std::optional<Hash> hash;
+    bool executable = false;
+    uint64_t size = 0;
+
+    void begin(uint64_t length)
+    {
+        if (!current() || !current()->links) return;
+        size = length;
+        sink.emplace(HashAlgorithm::SHA256);
+        *sink << narVersionMagic1 << "(" << "type" << "regular";
+        if (executable) *sink << "executable" << "";
+        *sink << "contents" << length;
+    }
+    void operator()(std::string_view data)
+    {
+        if (sink) (*sink)(data);
+    }
+    void finish()
+    {
+        if (!sink) return;
+        writePadding(size, *sink);
+        *sink << ")";
+        hash = sink->finish().hash;
+    }
+    void remember(const struct stat & st)
+    {
+        if (hash)
+            current()->links->files.insert_or_assign({st.st_dev, st.st_ino},
+                LinkIndex::Entry{size, executable, *hash});
+    }
+    void remember(int fd)
+    {
+        if (!hash) return;
+        struct stat st{};
+        check(::fstat(fd, &st), "stat APFS file key");
+        remember(st);
+    }
+
+    std::filesystem::path anchor() const
+    {
+        return current()->links->directory / hash->to_string(HashFormat::Nix32, false);
+    }
+
+    // Only reuse canonical store files. The subsequent Nix metadata pass
+    // must have nothing to change on an inode shared with a live path.
+    bool canonical(const struct stat & st) const
+    {
+        return S_ISREG(st.st_mode) && uint64_t(st.st_size) == size
+            && (st.st_mode & 07777) == (executable ? 0555 : 0444)
+            && st.st_uid == ::geteuid() && st.st_mtime == 1 && !(st.st_flags & ~UF_COMPRESSED);
+    }
+
+    bool existing() const
+    {
+        struct stat st{};
+        return hash && !::lstat(anchor().c_str(), &st) && canonical(st);
+    }
+
+    // Keep RestoreSink's exclusive creation and dirfd confinement. Its open
+    // fd still refers to the empty placeholder, never to the shared file.
+    bool linkInto(FileSystemObjectSink & parent, const CanonPath & path)
+    {
+        auto * dst = dynamic_cast<RestoreSink *>(&parent);
+        if (!hash || !dst || !dst->dirFd || path.isRoot() || !path.parent()->isRoot()
+            || dst->dstPath.string().find(".app/Contents") != std::string::npos) return false;
+#if NIX_SUPPORT_ACL
+        return false; // Canonicalisation may strip extended attributes.
+#else
+        const auto tmp = ".apfs-link-" + std::to_string(::arc4random()) + "-" + std::to_string(::arc4random());
+        int fd = dst->dirFd.get();
+        // Inspect the actual link, not a racy pre-GC snapshot of the anchor.
+        if (::linkat(AT_FDCWD, anchor().c_str(), fd, tmp.c_str(), 0)) return false;
+        struct stat st{};
+        if (::fstatat(fd, tmp.c_str(), &st, AT_SYMLINK_NOFOLLOW) || !canonical(st)
+            || ::renameat(fd, tmp.c_str(), fd, path.rel_c_str())) {
+            check(::unlinkat(fd, tmp.c_str(), 0), "remove unused APFS link");
+            return false;
+        }
+        remember(st);
+        ++current()->links->linked;
+        return true;
+#endif
+    }
+};
+}
+#endif

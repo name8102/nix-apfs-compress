@@ -40,7 +40,7 @@ writer = writer.replace(
 ).replace("throw std::runtime_error(", "throw Error(")
 writer = writer.replace('"nix35-pool.hh"', '"apfs-pool.hh"')
 diff("apfs-nar.hh", "", writer)
-for name in ("restore", "output", "pool"):
+for name in ("restore", "output", "pool", "links"):
     diff("apfs-" + name + ".hh", "", (repo / f"native/nix35-{name}.hh").read_text())
 
 edit(
@@ -105,6 +105,7 @@ apfsNar::Session *& apfsNar::current()
         primary,
         """#ifdef __APPLE__
                 apfsNar::Session apfsImport;
+                apfsNar::LinkIndex apfsLinks(linksDir, !repair && config->getLocalSettings().autoOptimiseStore);
                 if (apfsNar::current())
                     apfsNar::restore(tempPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
                 else
@@ -138,6 +139,7 @@ apfsNar::Session *& apfsNar::current()
         "    if (!inMemoryAndDontNeedRestore) {",
         """#ifdef __APPLE__
     apfsNar::Session apfsImport;
+    apfsNar::LinkIndex apfsLinks(linksDir, !repair && localSettings.autoOptimiseStore);
     // Stage compressed additions privately and check before replacing a repair target.
     bool apfsArchive = apfsNar::current() && dumpMethod == FileSerialisationMethod::NixArchive;
 #endif
@@ -212,6 +214,7 @@ edit(
         // The builder has exited, UID validation and all output rewrites
         // are complete, and newInfo describes the original logical bytes.
         apfsNar::Session apfsOutput;
+        apfsNar::LinkIndex apfsLinks(store.linksDir, buildMode == bmNormal && localSettings.autoOptimiseStore);
         if (apfsNar::current() && buildMode != bmCheck) {
             AutoCloseFD stageFd;
             AutoDelete cleanup;
@@ -235,6 +238,22 @@ edit(
         apfsNar::verify(actualPath, newInfo.narHash, newInfo.narSize);
 #endif
         /* Calculate where we'll move the output files.""",
+    ),
+)
+hash_file = "hashPath(makeFSSourceAccessor(path), FileSerialisationMethod::NixArchive, HashAlgorithm::SHA256).hash"
+edit(
+    "optimise-store.cc",
+    ("namespace nix {", '#include "apfs-links.hh"\n\nnamespace nix {'),
+    (
+        "Hash hash = " + hash_file + ";",
+        """Hash hash = [&]() {
+#ifdef __APPLE__
+        if (auto cached = apfsNar::LinkIndex::lookup(st)) return *cached;
+#endif
+        return """
+        + hash_file
+        + """;
+    }();""",
     ),
 )
 (repo / "patches/nix-2.35.6.patch").write_text("".join(out))

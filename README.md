@@ -14,7 +14,7 @@ sudo /run/current-system/sw/bin/nix-apfs-compress backfill --optimise
 
 补压建立、校验并交换私有副本；所有任务完成后才通过 daemon 调用 Nix 原生去重。忙碌、错误或仍有待处理任务时不启动去重，重跑同一命令续做。按策略跳过的路径仍可参与 Nix 去重。`--optimise` 不接受 `--limit` 或 `--path`。Nix 输出的是合并文件的逻辑大小，不能与按分配块计算的压缩节省量相加。
 
-迁移完成后，在支持的 nix-darwin 主机上设置 `nix.settings.auto-optimise-store = true;`。导入和本地构建先压缩并校验，随后由 Nix 使用内容和执行位匹配 `.links`，无需定时任务。已有的索引副本可能是未压缩表示，不能保证保留所有副本中最小的那份。补压不会拆开硬链接，所以不要先去重再指望全库补压。
+迁移完成后，在支持的 nix-darwin 主机上设置 `nix.settings.auto-optimise-store = true;`。此后[导入和本地构建](docs/nix35.md#随写入去重)会在读取文件时计算 Nix 去重哈希。能完整缓冲的重复文件可跳过编码和数据写入，仍须通过整包校验，无需定时任务。已有的索引副本可能是未压缩表示，不能保证保留所有副本中最小的那份。补压不会拆开硬链接，所以不要先去重再指望全库补压。
 
 ## 单独补压系统 Store
 

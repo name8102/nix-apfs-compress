@@ -181,7 +181,14 @@ def check(binary, d):
     )
     first = d / "first-copy"
     first.mkdir()
-    for name, size in [("tiny", 45), ("inline", 8192), ("fork", 196608)]:
+    for name, size in [
+        ("tiny", 45),
+        ("plain", 2048),
+        ("inline", 8192),
+        ("fork", 196608),
+        ("full-batch", 524288),
+        ("stream", 1048577),
+    ]:
         (first / name).write_bytes(b"D" * size)
     second = d / "second-copy"
     second.mkdir()
@@ -189,10 +196,14 @@ def check(binary, d):
         (second / f.name).write_bytes(f.read_bytes())
     (second / "exec").write_bytes((first / "tiny").read_bytes())
     (second / "exec").chmod(0o755)
-    one, two = [
-        Path(run([cli, "--add", source], auto).stdout.decode().strip())
-        for source in (first, second)
-    ]
+    a, b = [run([cli, "--add", source], auto) for source in (first, second)]
+    one, two = [Path(r.stdout.decode().strip()) for r in (a, b)]
+    assert b"APFS_LINKS reused=6 linked=0" in a.stderr, a.stderr[-800:]
+    assert b"APFS_LINKS reused=7 linked=5" in b.stderr, b.stderr[-800:]
+    # Compare against the stock single-file NAR hashes, not just our own keys.
+    for f in second.iterdir():
+        digest = run([STOCK / "bin/nix-hash", "--type", "sha256", "--base32", f], env)
+        assert (store / ".links" / digest.stdout.decode().strip()).samefile(two / f.name)
     built = Path(
         run(build_cmd("dedup-build", f'/bin/cp -R "{first}" "$out"'), auto)
         .stdout.decode()
@@ -202,9 +213,48 @@ def check(binary, d):
         verify(path)
         for f in first.iterdir():
             target = path / f.name
-            assert target.stat().st_flags & stat.UF_COMPRESSED
+            assert bool(target.stat().st_flags & stat.UF_COMPRESSED) == (f.name != "plain")
             assert target.samefile(one / f.name) and target.read_bytes() == f.read_bytes()
     assert not (two / "exec").samefile(one / "tiny")
+    # Nested paths may reuse the same inode more than once. Never modify a
+    # shared inode to canonicalise a new import, even if readback fails.
+    nested = d / "nested-copy"
+    (nested / "lib").mkdir(parents=True)
+    (nested / "test.app/Contents").mkdir(parents=True)
+    for rel in ("lib/a", "lib/b", "test.app/Contents/data"):
+        (nested / rel).write_bytes((first / "inline").read_bytes())
+    result = run([cli, "--add", nested], auto)
+    assert b"linked=2" in result.stderr, result.stderr[-800:]
+    tree = Path(result.stdout.decode().strip())
+    verify(tree)
+    for name in ("a", "b"):
+        assert (tree / "lib" / name).samefile(one / "inline")
+    assert not (tree / "test.app/Contents/data").samefile(one / "inline")
+
+    # Substitute a wrong, same-length anchor in this private store, without
+    # ever writing to a live inode. No new path may be published.
+    bad = d / "bad-anchor"
+    bad.mkdir()
+    (bad / "copy").write_bytes((first / "inline").read_bytes())
+    digest = run([STOCK / "bin/nix-hash", "--type", "sha256", "--base32", bad / "copy"], env)
+    anchor = store / ".links" / digest.stdout.decode().strip()
+    assert anchor.samefile(one / "inline")
+    anchor.unlink()
+    try:
+        anchor.write_bytes(b"X" * 8192)
+        anchor.chmod(0o444)
+        os.utime(anchor, (1, 1))
+        fail = run([cli, "--add", bad], auto, expect=False)
+        assert fail.returncode and b"APFS readback did not match" in fail.stderr, fail.stderr[
+            -800:
+        ]
+        assert not list(store.glob("*-bad-anchor"))
+        assert anchor.stat().st_nlink == 1
+        verify(one)
+    finally:
+        anchor.unlink(missing_ok=True)
+        os.link(one / "inline", anchor)
+    verify(Path(run([cli, "--add", bad], auto).stdout.decode().strip()))
     run([cli, "--delete", two], env)
     verify(one)
     verify(built)

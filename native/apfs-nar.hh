@@ -25,6 +25,7 @@ namespace nix::apfsNar {
 
 // A single TLS slot defined in libutil and shared with libstore. Only the
 // synchronous NAR restore and its metadata pass can use this import's inodes.
+struct LinkIndex;
 struct Session;
 Session *& current();
 
@@ -34,6 +35,7 @@ inline void check(int rc, const char *what)
 }
 
 struct Session {
+    LinkIndex *links = nullptr;
     Session *previous;
     std::set<std::pair<dev_t, ino_t>> written;
     uint64_t logical = 0, payload = 0, index = 0, blocks = 0;
@@ -177,9 +179,11 @@ public:
             std::memcpy(input.get()+used,data.data(),n);
             used += n;
             data.remove_prefix(n);
-            if (used == width*chunk) emit();
+            if (used == width*chunk && (remaining || !data.empty())) emit();
         }
     }
+
+    bool buffered() const { return used == size; }
 
     // Small files fit in the first batch. Never allocate a resource fork
     // for them; when the inline budget is exceeded retain the original bytes.
@@ -244,8 +248,8 @@ public:
         return true;
     }
 
-    template<class Interrupt>
-    bool fromFile(int src, Interrupt interrupt)
+    template<class Interrupt, class Observe>
+    void readFrom(int src, Interrupt interrupt, Observe && observe)
     {
         std::array<char, chunk> buffer;
         while (true) {
@@ -254,8 +258,17 @@ public:
             if (got < 0 && errno == EINTR) continue;
             check(got, "read APFS source");
             if (!got) break;
-            append({buffer.data(), static_cast<size_t>(got)});
+            std::string_view data{buffer.data(), static_cast<size_t>(got)};
+            observe(data);
+            append(data);
         }
+        if (remaining) throw std::runtime_error("short APFS source");
+    }
+
+    template<class Interrupt>
+    bool fromFile(int src, Interrupt interrupt)
+    {
+        readFrom(src, interrupt, [](std::string_view) {});
         return finish(false);
     }
 };

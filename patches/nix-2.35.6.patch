@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/libstore/apfs-nar.hh
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,277 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "nix/util/error.hh"
@@ -29,6 +29,7 @@
 +
 +// A single TLS slot defined in libutil and shared with libstore. Only the
 +// synchronous NAR restore and its metadata pass can use this import's inodes.
++struct LinkIndex;
 +struct Session;
 +Session *& current();
 +
@@ -38,6 +39,7 @@
 +}
 +
 +struct Session {
++    LinkIndex *links = nullptr;
 +    Session *previous;
 +    std::set<std::pair<dev_t, ino_t>> written;
 +    uint64_t logical = 0, payload = 0, index = 0, blocks = 0;
@@ -181,9 +183,11 @@
 +            std::memcpy(input.get()+used,data.data(),n);
 +            used += n;
 +            data.remove_prefix(n);
-+            if (used == width*chunk) emit();
++            if (used == width*chunk && (remaining || !data.empty())) emit();
 +        }
 +    }
++
++    bool buffered() const { return used == size; }
 +
 +    // Small files fit in the first batch. Never allocate a resource fork
 +    // for them; when the inline budget is exceeded retain the original bytes.
@@ -248,8 +252,8 @@
 +        return true;
 +    }
 +
-+    template<class Interrupt>
-+    bool fromFile(int src, Interrupt interrupt)
++    template<class Interrupt, class Observe>
++    void readFrom(int src, Interrupt interrupt, Observe && observe)
 +    {
 +        std::array<char, chunk> buffer;
 +        while (true) {
@@ -258,8 +262,17 @@
 +            if (got < 0 && errno == EINTR) continue;
 +            check(got, "read APFS source");
 +            if (!got) break;
-+            append({buffer.data(), static_cast<size_t>(got)});
++            std::string_view data{buffer.data(), static_cast<size_t>(got)};
++            observe(data);
++            append(data);
 +        }
++        if (remaining) throw Error("short APFS source");
++    }
++
++    template<class Interrupt>
++    bool fromFile(int src, Interrupt interrupt)
++    {
++        readFrom(src, interrupt, [](std::string_view) {});
 +        return finish(false);
 +    }
 +};
@@ -267,10 +280,10 @@
 +#endif
 --- /dev/null
 +++ b/src/libstore/apfs-restore.hh
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,138 @@
 +#pragma once
 +#ifdef __APPLE__
-+#include "apfs-nar.hh"
++#include "apfs-links.hh"
 +#include "nix/store/posix-fs-canonicalise.hh"
 +#include "nix/store/pathlocks.hh"
 +#include "nix/util/file-system.hh"
@@ -286,20 +299,28 @@
 +{
 +    CreateRegularFileSink & plain;
 +    std::unique_ptr<Writer> writer;
++    FileKey key;
++    int fd = -1;
++    std::optional<std::string> small;
 +    ~File() override;
 +    explicit File(CreateRegularFileSink & plain) : plain(plain) {}
 +
-+    void isExecutable() override { plain.isExecutable(); }
++    void isExecutable() override { key.executable = true; plain.isExecutable(); }
 +    void preallocateContents(uint64_t size) override
 +    {
 +        auto * out = dynamic_cast<FdSink *>(&plain);
 +        if (!out) throw Error("unexpected Nix restore sink");
-+        writer = Writer::start(out->fd, size);
-+        if (!writer) plain.preallocateContents(size);
++        fd = out->fd;
++        key.begin(size);
++        writer = Writer::start(fd, size);
++        if (!writer && key.sink && size && size <= 4096) small.emplace();
++        else if (!writer) plain.preallocateContents(size);
 +    }
 +    void operator()(std::string_view data) override
 +    {
-+        if (writer) writer->append(data);
++        key(data);
++        if (small) small->append(data);
++        else if (writer) writer->append(data);
 +        else plain(data);
 +    }
 +};
@@ -315,7 +336,12 @@
 +        sink.createRegularFile(path, [&](CreateRegularFileSink & plain) {
 +            File file(plain);
 +            func(file);
++            file.key.finish();
++            if ((file.small || (file.writer && file.writer->buffered()))
++                && file.key.linkInto(sink, path)) return;
 +            if (file.writer) file.writer->finish();
++            if (file.small) plain(*file.small);
++            file.key.remember(file.fd);
 +        });
 +    }
 +    void createDirectory(const CanonPath & path) override { sink.createDirectory(path); }
@@ -381,12 +407,13 @@
 +inline void verify(const std::filesystem::path & path, const Hash & expected, uint64_t size)
 +{
 +    auto * session = current();
-+    if (!session || session->written.empty()) return;
++    if (!session || (session->written.empty() && !(session->links && !session->links->files.empty()))) return;
 +    HashSink hash{expected.algo};
 +    dumpPath(path, hash);
 +    auto result = hash.finish();
 +    if (result.hash != expected || result.numBytesDigested != size)
 +        throw Error("APFS readback did not match expected NAR for %s", PathFmt(path));
++    if (session->links) session->links->verified = true;
 +    session->report();
 +}
 +
@@ -394,7 +421,7 @@
 +#endif
 --- /dev/null
 +++ b/src/libstore/apfs-output.hh
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,121 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "apfs-restore.hh"
@@ -459,7 +486,15 @@
 +    AutoCloseFD dst{::openat(stage, "compressed", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
 +    if (!dst) throw SysError("creating APFS output file");
 +    auto writer = sameProvenance(src.get(), dst.get()) ? Writer::start(dst.get(), st.st_size) : nullptr;
-+    if (!writer || !writer->fromFile(src.get(), [] { checkInterrupt(); })) {
++    FileKey key;
++    if (writer) {
++        key.executable = st.st_mode & S_IXUSR;
++        key.begin(st.st_size);
++        writer->readFrom(src.get(), [] { checkInterrupt(); }, key);
++        key.finish();
++        key.remember(st);
++    }
++    if (!writer || (writer->buffered() && key.existing()) || !writer->finish(false)) {
 +        check(::unlinkat(stage, "compressed", 0), "removing unused APFS output");
 +        return;
 +    }
@@ -470,6 +505,7 @@
 +        check(::unlinkat(stage, "compressed", 0), "removing unprofitable APFS output");
 +        return;
 +    }
++    key.remember(newSt);
 +    if (newSt.st_gid != st.st_gid)
 +        check(::fchown(dst.get(), st.st_uid, st.st_gid), "set APFS output group");
 +    check(::fchmod(dst.get(), st.st_mode & 0777), "set APFS output mode");
@@ -592,6 +628,141 @@
 +    }
 +};
 +}
+--- /dev/null
++++ b/src/libstore/apfs-links.hh
+@@ -0,0 +1,132 @@
++#pragma once
++#ifdef __APPLE__
++#include "apfs-nar.hh"
++#include "nix/util/archive.hh"
++#include "nix/util/hash.hh"
++#include "nix/util/file-system.hh"
++#include <fcntl.h>
++#include <map>
++
++namespace nix::apfsNar {
++
++// Never share a hash across imports. Only publish this index to the optimiser
++// after independent NAR readback has verified the actual staged bytes.
++struct LinkIndex {
++    struct Entry { uint64_t size; bool executable; Hash hash; };
++    std::map<std::pair<dev_t, ino_t>, Entry> files;
++    const std::filesystem::path & directory;
++    bool verified = false;
++    size_t hits = 0, linked = 0;
++
++    LinkIndex(const std::filesystem::path & dir, bool enabled) : directory(dir)
++    {
++        if (enabled && current()) current()->links = this;
++    }
++    ~LinkIndex()
++    {
++        if (!current() || current()->links != this) return;
++        current()->links = nullptr;
++        if (std::getenv("NIX_APFS_NAR_STATS"))
++            std::fprintf(stderr,"APFS_LINKS reused=%zu linked=%zu\n", hits, linked);
++    }
++
++    static std::optional<Hash> lookup(const struct stat & st)
++    {
++        auto * index = current() ? current()->links : nullptr;
++        if (!index || !index->verified || !S_ISREG(st.st_mode)) return {};
++        auto it = index->files.find({st.st_dev, st.st_ino});
++        if (it == index->files.end() || it->second.size != uint64_t(st.st_size)
++            || it->second.executable != bool(st.st_mode & S_IXUSR)) return {};
++        ++index->hits;
++        return it->second.hash;
++    }
++};
++
++struct FileKey {
++    std::optional<HashSink> sink;
++    std::optional<Hash> hash;
++    bool executable = false;
++    uint64_t size = 0;
++
++    void begin(uint64_t length)
++    {
++        if (!current() || !current()->links) return;
++        size = length;
++        sink.emplace(HashAlgorithm::SHA256);
++        *sink << narVersionMagic1 << "(" << "type" << "regular";
++        if (executable) *sink << "executable" << "";
++        *sink << "contents" << length;
++    }
++    void operator()(std::string_view data)
++    {
++        if (sink) (*sink)(data);
++    }
++    void finish()
++    {
++        if (!sink) return;
++        writePadding(size, *sink);
++        *sink << ")";
++        hash = sink->finish().hash;
++    }
++    void remember(const struct stat & st)
++    {
++        if (hash)
++            current()->links->files.insert_or_assign({st.st_dev, st.st_ino},
++                LinkIndex::Entry{size, executable, *hash});
++    }
++    void remember(int fd)
++    {
++        if (!hash) return;
++        struct stat st{};
++        check(::fstat(fd, &st), "stat APFS file key");
++        remember(st);
++    }
++
++    std::filesystem::path anchor() const
++    {
++        return current()->links->directory / hash->to_string(HashFormat::Nix32, false);
++    }
++
++    // Only reuse canonical store files. The subsequent Nix metadata pass
++    // must have nothing to change on an inode shared with a live path.
++    bool canonical(const struct stat & st) const
++    {
++        return S_ISREG(st.st_mode) && uint64_t(st.st_size) == size
++            && (st.st_mode & 07777) == (executable ? 0555 : 0444)
++            && st.st_uid == ::geteuid() && st.st_mtime == 1 && !(st.st_flags & ~UF_COMPRESSED);
++    }
++
++    bool existing() const
++    {
++        struct stat st{};
++        return hash && !::lstat(anchor().c_str(), &st) && canonical(st);
++    }
++
++    // Keep RestoreSink's exclusive creation and dirfd confinement. Its open
++    // fd still refers to the empty placeholder, never to the shared file.
++    bool linkInto(FileSystemObjectSink & parent, const CanonPath & path)
++    {
++        auto * dst = dynamic_cast<RestoreSink *>(&parent);
++        if (!hash || !dst || !dst->dirFd || path.isRoot() || !path.parent()->isRoot()
++            || dst->dstPath.string().find(".app/Contents") != std::string::npos) return false;
++#if NIX_SUPPORT_ACL
++        return false; // Canonicalisation may strip extended attributes.
++#else
++        const auto tmp = ".apfs-link-" + std::to_string(::arc4random()) + "-" + std::to_string(::arc4random());
++        int fd = dst->dirFd.get();
++        // Inspect the actual link, not a racy pre-GC snapshot of the anchor.
++        if (::linkat(AT_FDCWD, anchor().c_str(), fd, tmp.c_str(), 0)) return false;
++        struct stat st{};
++        if (::fstatat(fd, tmp.c_str(), &st, AT_SYMLINK_NOFOLLOW) || !canonical(st)
++            || ::renameat(fd, tmp.c_str(), fd, path.rel_c_str())) {
++            check(::unlinkat(fd, tmp.c_str(), 0), "remove unused APFS link");
++            return false;
++        }
++        remember(st);
++        ++current()->links->linked;
++        return true;
++#endif
++    }
++};
++}
++#endif
 --- a/src/libstore/meson.build
 +++ b/src/libstore/meson.build
 @@ -397,7 +397,7 @@
@@ -670,13 +841,14 @@
  
  void LocalStoreConfig::anchor() {}
  
-@@ -1078,7 +1090,13 @@
+@@ -1078,7 +1090,14 @@
  
                  TeeSource wrapperSource{source, hashSink};
  
 -                restorePath(tempPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
 +#ifdef __APPLE__
 +                apfsNar::Session apfsImport;
++                apfsNar::LinkIndex apfsLinks(linksDir, !repair && config->getLocalSettings().autoOptimiseStore);
 +                if (apfsNar::current())
 +                    apfsNar::restore(tempPath, wrapperSource, config->getLocalSettings().fsyncStorePaths);
 +                else
@@ -685,7 +857,7 @@
  
                  auto hashResult = hashSink.finish();
  
-@@ -1096,6 +1114,9 @@
+@@ -1096,6 +1115,9 @@
                          info.narSize,
                          hashResult.numBytesDigested);
  
@@ -695,7 +867,7 @@
                  if (info.ca) {
                      auto & specified = *info.ca;
                      auto actualHash = ({
-@@ -1134,11 +1155,14 @@
+@@ -1134,11 +1156,14 @@
                  /* Now that the content address / signed NAR contents is checked, we can move the path into place.
                     TODO: We should use atomic exchange (RENAME_EXCHANGE and renamex_np with RENAME_SWAP) if possible. */
  
@@ -715,19 +887,20 @@
  
                  /* Clean up the staging directory. */
                  delTempDir.deletePath();
-@@ -1232,6 +1256,11 @@
+@@ -1232,6 +1257,12 @@
         wrong sort, and we need to rehash. */
      bool inMemoryAndDontNeedRestore = inMemory && methodsMatch;
  
 +#ifdef __APPLE__
 +    apfsNar::Session apfsImport;
++    apfsNar::LinkIndex apfsLinks(linksDir, !repair && localSettings.autoOptimiseStore);
 +    // Stage compressed additions privately and check before replacing a repair target.
 +    bool apfsArchive = apfsNar::current() && dumpMethod == FileSerialisationMethod::NixArchive;
 +#endif
      if (!inMemoryAndDontNeedRestore) {
          /* Drain what we pulled so far, and then keep on pulling */
          StringSource dumpSource{dump};
-@@ -1241,13 +1270,21 @@
+@@ -1241,13 +1272,21 @@
          delTempDir = std::make_unique<AutoDelete>(tempDir);
          tempPath = tempDir / "x";
  
@@ -750,7 +923,7 @@
  
      auto desc = ContentAddressWithReferences::fromParts(
          hashMethod,
-@@ -1275,7 +1312,23 @@
+@@ -1275,7 +1314,23 @@
          /* The path may have been created by another process in the meantime, so check again. */
          if (repair || !isValidPathUncached(dstPath)) {
  
@@ -775,7 +948,7 @@
  
              autoGC();
  
-@@ -1295,7 +1348,10 @@
+@@ -1295,7 +1350,10 @@
                  }
              } else {
                  /* Move the temporary path we restored above. */
@@ -797,7 +970,7 @@
  #endif
  
  #if NIX_WITH_AWS_AUTH
-@@ -1478,6 +1479,25 @@
+@@ -1478,6 +1479,26 @@
              },
              output->raw);
  
@@ -805,6 +978,7 @@
 +        // The builder has exited, UID validation and all output rewrites
 +        // are complete, and newInfo describes the original logical bytes.
 +        apfsNar::Session apfsOutput;
++        apfsNar::LinkIndex apfsLinks(store.linksDir, buildMode == bmNormal && localSettings.autoOptimiseStore);
 +        if (apfsNar::current() && buildMode != bmCheck) {
 +            AutoCloseFD stageFd;
 +            AutoDelete cleanup;
@@ -823,7 +997,7 @@
          /* FIXME: set proper permissions in restorePath() so
              we don't have to do another traversal. */
          canonicalisePathMetaData(
-@@ -1490,6 +1510,9 @@
+@@ -1490,6 +1511,9 @@
                  NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)},
              inodesSeen);
  
@@ -833,3 +1007,28 @@
          /* Calculate where we'll move the output files. In the checking case we
             will leave leave them where they are, for now, rather than move to
             their usual "final destination" */
+--- a/src/libstore/optimise-store.cc
++++ b/src/libstore/optimise-store.cc
+@@ -17,6 +17,8 @@
+ #include <errno.h>
+ 
+ #include "store-config-private.hh"
++
++#include "apfs-links.hh"
+ 
+ namespace nix {
+ 
+@@ -157,7 +159,12 @@
+        Also note that if `path' is a symlink, then we're hashing the
+        contents of the symlink (i.e. the result of readlink()), not
+        the contents of the target (which may not even exist). */
+-    Hash hash = hashPath(makeFSSourceAccessor(path), FileSerialisationMethod::NixArchive, HashAlgorithm::SHA256).hash;
++    Hash hash = [&]() {
++#ifdef __APPLE__
++        if (auto cached = apfsNar::LinkIndex::lookup(st)) return *cached;
++#endif
++        return hashPath(makeFSSourceAccessor(path), FileSerialisationMethod::NixArchive, HashAlgorithm::SHA256).hash;
++    }();
+     debug("%s has hash '%s'", PathFmt(path), hash.to_string(HashFormat::Nix32, true));
+ 
+     /* Check if this is a known hash. */

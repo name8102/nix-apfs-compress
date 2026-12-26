@@ -1,6 +1,6 @@
 #pragma once
 #ifdef __APPLE__
-#include "apfs-nar.hh"
+#include "apfs-links.hh"
 #include "nix/store/posix-fs-canonicalise.hh"
 #include "nix/store/pathlocks.hh"
 #include "nix/util/file-system.hh"
@@ -16,20 +16,28 @@ struct File final : CreateRegularFileSink
 {
     CreateRegularFileSink & plain;
     std::unique_ptr<Writer> writer;
+    FileKey key;
+    int fd = -1;
+    std::optional<std::string> small;
     ~File() override;
     explicit File(CreateRegularFileSink & plain) : plain(plain) {}
 
-    void isExecutable() override { plain.isExecutable(); }
+    void isExecutable() override { key.executable = true; plain.isExecutable(); }
     void preallocateContents(uint64_t size) override
     {
         auto * out = dynamic_cast<FdSink *>(&plain);
         if (!out) throw Error("unexpected Nix restore sink");
-        writer = Writer::start(out->fd, size);
-        if (!writer) plain.preallocateContents(size);
+        fd = out->fd;
+        key.begin(size);
+        writer = Writer::start(fd, size);
+        if (!writer && key.sink && size && size <= 4096) small.emplace();
+        else if (!writer) plain.preallocateContents(size);
     }
     void operator()(std::string_view data) override
     {
-        if (writer) writer->append(data);
+        key(data);
+        if (small) small->append(data);
+        else if (writer) writer->append(data);
         else plain(data);
     }
 };
@@ -45,7 +53,12 @@ struct Tree final : FileSystemObjectSink
         sink.createRegularFile(path, [&](CreateRegularFileSink & plain) {
             File file(plain);
             func(file);
+            file.key.finish();
+            if ((file.small || (file.writer && file.writer->buffered()))
+                && file.key.linkInto(sink, path)) return;
             if (file.writer) file.writer->finish();
+            if (file.small) plain(*file.small);
+            file.key.remember(file.fd);
         });
     }
     void createDirectory(const CanonPath & path) override { sink.createDirectory(path); }
@@ -111,12 +124,13 @@ inline bool swapRepair(const std::filesystem::path & stage, const std::filesyste
 inline void verify(const std::filesystem::path & path, const Hash & expected, uint64_t size)
 {
     auto * session = current();
-    if (!session || session->written.empty()) return;
+    if (!session || (session->written.empty() && !(session->links && !session->links->files.empty()))) return;
     HashSink hash{expected.algo};
     dumpPath(path, hash);
     auto result = hash.finish();
     if (result.hash != expected || result.numBytesDigested != size)
         throw Error("APFS readback did not match expected NAR for %s", PathFmt(path));
+    if (session->links) session->links->verified = true;
     session->report();
 }
 

@@ -48,6 +48,7 @@ if [ "$bench" = 1 ]; then
     python3 -B native/cache35.py --binary "$bin" --rounds 6 >"$dir/signed.jsonl"
     python3 -B native/stress35.py "$bin" --rounds 3 >"$dir/stress.jsonl"
     python3 -B native/stream35.py "$bin" >"$dir/stream.jsonl"
+    python3 -B native/links35.py "$bin" >"$dir/links.jsonl"
     python3 -B native/read35.py "$bin" >"$dir/read.jsonl"
     python3 -B native/report35.py "$dir/signed.jsonl" "$dir/stress.jsonl"
 else
