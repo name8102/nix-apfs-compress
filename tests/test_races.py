@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from lix_apfs import apfs
-from lix_apfs.engine import worker
-from lix_apfs.store import Busy, Store, identity, lock
+from nix_apfs_compress import apfs
+from nix_apfs_compress.engine import worker
+from nix_apfs_compress.store import Busy, Store, identity, lock
 from tests.support import lab
 
 

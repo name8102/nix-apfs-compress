@@ -1,5 +1,5 @@
-from lix_apfs.lab import Lab
-from lix_apfs.lab import lab as sandbox
+from nix_apfs_compress.lab import Lab
+from nix_apfs_compress.lab import lab as sandbox
 
 
 class TestStore(Lab):

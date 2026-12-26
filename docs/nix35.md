@@ -1,6 +1,6 @@
 # Nix 2.35.6 在 macOS 上流式写入 APFS
 
-构建和隔离验证基于 Apple M4 Pro、macOS 27.0.1、aarch64-darwin，Nixpkgs 固定在 `a349d4b3ce421fa2a68b233bf13609665ebf0884`。配置只为 Nix 2.35.6 的官方包启用补丁。客户端、默认 profile 和已有 Store 路径都可以保持原样。
+构建和隔离验证基于 Apple M4 Pro、macOS 27.0.1、aarch64-darwin，Nixpkgs 固定在 `a349d4b3ce421fa2a68b233bf13609665ebf0884`。配置只为 Nix 2.35.6 的官方包（含 nixpkgs 的 +1 curl 修复）启用补丁。客户端、默认 profile 和已有 Store 路径都可以保持原样。
 
 ## 处理范围
 
@@ -115,6 +115,6 @@ python3 -B native/report35.py docs/nix35-signed.jsonl docs/nix35-stress.jsonl
 这台 Mac 还有与本任务无关的 Home Manager 改动，建议首次上线只切换已经核对过的 daemon 项。正式操作需管理员在场。
 
 1. 核对当前系统与预演时的基线、候选包和 plist 引用。确认没有进行中的安装、GC、修复或旧版压缩事务，保留原 plist，并让新旧包都有持久 GC 根。
-2. 在实际卷的临时独立 Store 里用管理员身份验证受信任配置、真实构建用户、权限和回读。确认旧服务空闲后停用 `local.lix-apfs`，保留其代码和恢复记录。
+2. 在实际卷的临时独立 Store 里用管理员身份验证受信任配置、真实构建用户、权限和回读。确认旧服务空闲后停用 `local.lix-apfs`，保留恢复记录。
 3. 只加载已验证的候选 daemon。用普通用户添加一个全新样本，核对属主、模式、NAR、压缩标志和客户端访问。后续常规 nix-darwin 切换由声明式模块接管。
 4. 如需回退，恢复原 plist 和 daemon，并在配置中撤销模块导入。确认已压缩样本仍可读。按需恢复独立任务。回退无需解压既有文件。后续用上游版本重新构建包含压缩克隆的输出时，应注意旧版规范化逻辑可能清除该标志。

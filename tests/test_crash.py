@@ -6,8 +6,8 @@ import subprocess as sp
 import sys
 import unittest
 
-from lix_apfs.engine import worker
-from lix_apfs.store import Store, identity
+from nix_apfs_compress.engine import worker
+from nix_apfs_compress.store import Store, identity
 from tests.support import lab
 
 

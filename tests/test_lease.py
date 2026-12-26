@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lix_apfs.store import Busy, lock
+from nix_apfs_compress.store import Busy, lock
 
 
 class Lease(unittest.TestCase):

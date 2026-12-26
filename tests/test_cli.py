@@ -7,12 +7,12 @@ import time
 import unittest
 from pathlib import Path
 
-from lix_apfs.store import identity
+from nix_apfs_compress.store import identity
 from tests.support import lab
 
 
 def command(*args):
-    return [sys.executable, "-B", "-m", "lix_apfs", *args]
+    return [sys.executable, "-B", "-m", "nix_apfs_compress", *args]
 
 
 def read_until(proc, key):
@@ -74,7 +74,7 @@ class CLI(unittest.TestCase):
             t.verify()
 
     def test_no_real_store_mutations(self):
-        from lix_apfs.store import Invalid, Store
+        from nix_apfs_compress.store import Invalid, Store
 
         live = Store(Path("/"))
         with self.assertRaises(Invalid):

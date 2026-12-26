@@ -5,10 +5,10 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from lix_apfs.apfs import Skip, remove_private, scan
-from lix_apfs.engine import Policy, worth
-from lix_apfs.state import State
-from lix_apfs.store import Busy, Invalid, Item, Store, lock
+from nix_apfs_compress.apfs import Skip, remove_private, scan
+from nix_apfs_compress.engine import Policy, worth
+from nix_apfs_compress.state import State
+from nix_apfs_compress.store import Busy, Invalid, Item, Store, lock
 
 
 class Core(unittest.TestCase):
@@ -85,7 +85,7 @@ class Core(unittest.TestCase):
         store = SimpleNamespace(dir=self.d, db=marker, query=lambda *a: active if not a else [])
         state.discover(store)
         self.assertEqual(state.pending(), [item])
-        from lix_apfs.store import fingerprint
+        from nix_apfs_compress.store import fingerprint
 
         state.record(item, fingerprint(path), "compressed")
         self.assertEqual(state.discover(store), 0)

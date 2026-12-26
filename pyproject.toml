@@ -1,12 +1,12 @@
 [project]
-name = "lix-apfs"
-version = "0.2.0"
-description = "Incremental, verified APFS compression for Lix stores"
+name = "nix-apfs-compress"
+version = "0.3.0"
+description = "Streaming and verified APFS compression for the Nix store on macOS"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
-lix-apfs = "lix_apfs.cli:main"
+nix-apfs-compress = "nix_apfs_compress.cli:main"
 
 [tool.ruff]
 line-length = 96

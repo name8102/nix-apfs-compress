@@ -28,7 +28,7 @@ def positive(n):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="lix-apfs", description=__doc__)
+    p = argparse.ArgumentParser(prog="nix-apfs-compress", description=__doc__)
     commands = p.add_subparsers(dest="command", required=True)
     for name, help_text in [
         ("plan", "List registered paths by NAR size, read only"),
@@ -72,17 +72,8 @@ def parser():
             c.add_argument(
                 "--reconcile", type=positive, default=900, help="seconds between repair checks"
             )
-    commands.add_parser("preflight", help="Check system prerequisites without installing")
-    commands.add_parser("admin-install", help=argparse.SUPPRESS)
-    commands.add_parser("status", help="Read aggregate launchd service status")
-    commands.add_parser(
-        "system-tick", help="Run one enrolled system batch (installed job only)"
-    )
-    trial = commands.add_parser(
-        "trial-tick", help="Exercise the same policy in a private store"
-    )
-    trial.add_argument("--root", type=Path, required=True)
-    trial.add_argument("--init", action="store_true")
+    backfill = commands.add_parser("backfill", help="Compress existing system paths once")
+    backfill.add_argument("--limit", type=positive, help="maximum paths this pass")
     return p
 
 
@@ -195,29 +186,14 @@ def watch(w, args):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        if args.command in ("admin-install", "preflight"):
-            from .installer import install, preflight
+        if args.command == "backfill":
+            from .backfill import POLICY, SystemStore
 
-            if args.command == "admin-install":
-                install()
-            else:
-                preflight()
-            return 0
-        if args.command == "status":
-            from .service import STATUS
-
-            emit(**json.loads(STATUS.read_text()))
-            return 0
-        if args.command == "system-tick":
-            from .service import system_tick
-
-            return system_tick()
-        if args.command == "trial-tick":
-            from .service import ManagedStore, service_pass
-
-            report = service_pass(ManagedStore(args.root), initialize=args.init)
-            emit(**report)
-            return 0 if report["status"] != "error" else 1
+            with worker(SystemStore(), POLICY) as w:
+                w.state.configure(w.store, False, vars(POLICY))
+                status = batch(w, True, args.limit)
+                emit(summary=w.state.summary())
+                return status
         if args.command == "plan":
             plan(args)
             return 0
@@ -241,5 +217,5 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except (Invalid, Busy, OSError, sqlite3.Error, ValueError, RuntimeError) as e:
-        print(f"lix-apfs: {e}", file=sys.stderr)
+        print(f"nix-apfs-compress: {e}", file=sys.stderr)
         return 75 if isinstance(e, Busy) else 1

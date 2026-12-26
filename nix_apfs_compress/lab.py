@@ -6,8 +6,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from lix_apfs.apfs import DEFAULT_BIN, clean_env
-from lix_apfs.store import Store
+from nix_apfs_compress.apfs import DEFAULT_BIN, clean_env
+from nix_apfs_compress.store import Store
 
 
 class Lab:
@@ -55,5 +55,5 @@ class Lab:
 
 @contextmanager
 def lab(cls=Lab):
-    with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="lix-apfs-") as tmp:
+    with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="nix-apfs-compress-") as tmp:
         yield cls(tmp)

@@ -108,7 +108,7 @@ class Store:
     def prepare(self):
         # Interactive commands always use a private, user-owned store.
         if self.root == Path("/") or os.geteuid() == 0:
-            raise Invalid("System stores and root sessions are read-only in this build")
+            raise Invalid("Private commands require a non-root user and a private store")
         if sys.platform != "darwin":
             raise Invalid("Transactions require macOS")
         if Path("/nix/store").exists() and self.dir.samefile("/nix/store"):

@@ -5,7 +5,7 @@
 ## 14 个实际包的隔离预览
 
 ```sh
-./dist/lix-apfs.pyz preview lix-2.92.0 git-2.54.0 llvm-23.1.5 nodejs-slim-24.20.0 openssl-3.5.8 ripgrep-16.0.0 zstd-1.5.7 curl-impersonate-2.1.1 jq-1.8.2 python3-3.14.10 sqlite-3.54.0 libiconv-107 libxml2-2.15.4 cmake-4.5.0
+./dist/nix-apfs-compress.pyz preview lix-2.92.0 git-2.54.0 llvm-23.1.5 nodejs-slim-24.20.0 openssl-3.5.8 ripgrep-16.0.0 zstd-1.5.7 curl-impersonate-2.1.1 jq-1.8.2 python3-3.14.10 sqlite-3.54.0 libiconv-107 libxml2-2.15.4 cmake-4.5.0
 ```
 
 | 软件包 | 普通文件 | 压缩前 MiB | 压缩后 MiB | 节省 | 克隆 / 提交持锁 ms |
