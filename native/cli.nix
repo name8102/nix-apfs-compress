@@ -6,7 +6,7 @@
 }:
 stdenv.mkDerivation {
   pname = "nix-apfs-compress";
-  version = "0.5.0";
+  version = "0.6.0";
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -15,6 +15,7 @@ stdenv.mkDerivation {
       ./apfs-nar.hh
       ./nix35-pool.hh
       ./backfill.cc
+      ./cold.hh
     ];
   };
 

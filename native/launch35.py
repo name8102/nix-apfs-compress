@@ -34,6 +34,7 @@ def validate(old, new, binary):
     assert re.fullmatch(r"/nix/store/[a-z0-9]{32}-nix-2\.35\.\d+(?:\+\d+)?", str(binary))
     expected["ProgramArguments"][-1] = prefix + str(binary / "bin/nix-daemon")
     expected["EnvironmentVariables"]["NIX_APFS_NAR"] = "1"
+    expected["EnvironmentVariables"]["NIX_APFS_RELINK"] = "1"
     assert expected == new, "unexpected changes to the daemon plist"
     assert (binary / "bin/nix-daemon").is_file()
 
@@ -62,6 +63,7 @@ def run(binary, system):
     # Rehearse a stock rollback even when the live system is already patched.
     old["ProgramArguments"][-1] = "/bin/wait4path /nix/store && exec /run/current-system/sw/bin/nix-daemon"
     old["EnvironmentVariables"].pop("NIX_APFS_NAR", None)
+    old["EnvironmentVariables"].pop("NIX_APFS_RELINK", None)
     domain = "gui/" + str(os.getuid())
     label = "local.nix-apfs.rehearsal-" + uuid.uuid4().hex
     address = domain + "/" + label

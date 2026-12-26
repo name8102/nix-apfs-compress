@@ -1,0 +1,267 @@
+#pragma once
+// Explicit, non-root use outside the Store. Never feed mutable personal
+// directories to the Store transaction engine, or follow links out of a tree.
+#include <CommonCrypto/CommonDigest.h>
+#include <dirent.h>
+#include <sys/acl.h>
+#include <sys/attr.h>
+#include <sys/file.h>
+#include <ctime>
+#include <iostream>
+
+namespace cold {
+using namespace nix::apfsNar;
+
+struct Fd {
+    int fd;
+    explicit Fd(int fd) : fd(fd) {}
+    Fd(const Fd &) = delete;
+    ~Fd() { if (fd >= 0) ::close(fd); }
+};
+
+inline bool sameTime(timespec a, timespec b)
+{
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+inline bool same(const struct stat &a, const struct stat &b)
+{
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode
+        && a.st_size == b.st_size && a.st_nlink == b.st_nlink && a.st_flags == b.st_flags
+        && a.st_uid == b.st_uid && a.st_gid == b.st_gid && sameTime(a.st_mtimespec, b.st_mtimespec);
+}
+
+// Counting cloned blocks as freeable can turn a nominal saving into a loss.
+inline bool privateBlocks(int fd, uint64_t allocated)
+{
+    struct attrlist query{};
+    query.bitmapcount = ATTR_BIT_MAP_COUNT;
+    query.commonattr = ATTR_CMN_RETURNED_ATTRS;
+    query.forkattr = ATTR_CMNEXT_PRIVATESIZE;
+    struct __attribute__((packed)) { uint32_t size; attribute_set_t got; uint64_t bytes; } result{};
+    return !::fgetattrlist(fd, &query, &result, sizeof(result), FSOPT_ATTR_CMN_EXTENDED)
+        && result.size == sizeof(result) && (result.got.forkattr & ATTR_CMNEXT_PRIVATESIZE)
+        && result.bytes >= allocated;
+}
+
+inline bool simple(int fd)
+{
+    auto acl = ::acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (acl) {
+        acl_entry_t entry;
+        bool present = ::acl_get_entry(acl, ACL_FIRST_ENTRY, &entry) == 0;
+        ::acl_free(acl);
+        if (present) return false;
+    } else if (errno != ENOENT) return false;
+    constexpr char key[] = "com.apple.provenance";
+    char names[sizeof(key)]{};
+    auto n = ::flistxattr(fd, names, sizeof(names), 0);
+    return !n || (n == sizeof(key) && !std::memcmp(names, key, sizeof(key)));
+}
+
+inline bool provenance(int a, int b)
+{
+    constexpr auto key = "com.apple.provenance";
+    char x[128], y[128];
+    auto n = ::fgetxattr(a, key, x, sizeof(x), 0, 0);
+    bool absent = n < 0 && errno == ENOATTR;
+    auto m = ::fgetxattr(b, key, y, sizeof(y), 0, 0);
+    if (n < 0) return absent && m < 0 && errno == ENOATTR;
+    return n == m && !std::memcmp(x, y, n);
+}
+
+struct Hash {
+    CC_SHA256_CTX ctx;
+    Hash() { CC_SHA256_Init(&ctx); }
+    void operator()(std::string_view bytes)
+    {
+        CC_SHA256_Update(&ctx, bytes.data(), static_cast<CC_LONG>(bytes.size()));
+    }
+    auto finish()
+    {
+        std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> bytes;
+        CC_SHA256_Final(bytes.data(), &ctx);
+        return bytes;
+    }
+};
+
+struct Temp {
+    int parent;
+    std::string name = ".apfs-compact-" + std::to_string(::arc4random()) + "-" + std::to_string(::arc4random());
+    Fd out;
+    bool discard = false;
+    Temp(int dir, bool apply) : parent(dir), out(apply ? ::openat(dir, name.c_str(),
+        O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600) : -1)
+    {
+        if (apply) {
+            check(out.fd, "create private compressed file");
+            discard = true;
+        }
+    }
+    ~Temp() { if (discard) ::unlinkat(parent, name.c_str(), 0); }
+};
+
+struct Job {
+    bool apply, cache, unlock;
+    int root;
+    time_t cutoff;
+    uint64_t limit, percent;
+    dev_t device;
+    uint64_t files=0, tested=0, passed=0, saved=0, checkedBytes=0, shared=0, protectedFiles=0, busy=0, locked=0;
+
+    bool full() const { return limit && tested >= limit; }
+
+    void process(int dir, const char *name, const struct stat &st, bool writable)
+    {
+        ++files;
+        if (st.st_uid != ::geteuid() || st.st_flags || (st.st_mode & 07000)
+            || (!cache && (st.st_mode & 0222)) || st.st_mtime > cutoff
+            || !Writer::accepts(st.st_size) || st.st_blocks * 512 < st.st_size) return;
+        if (st.st_nlink != 1) { ++shared; return; }
+        if (!writable) {
+            ++locked;
+            if (apply && (!unlock || dir == root)) return;
+        }
+        Fd src(::openat(dir, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
+        struct stat now{};
+        if (src.fd < 0 || (apply && ::flock(src.fd, LOCK_EX | LOCK_NB))
+            || ::fstat(src.fd, &now) || !same(st, now)) { ++busy; return; }
+        uint64_t allocated = st.st_blocks * 512;
+        if (!privateBlocks(src.fd, allocated)) { ++shared; return; }
+        if (!simple(src.fd)) { ++protectedFiles; return; }
+        // Stage at the selected writable root if the file's own directory
+        // is read-only. Only the final rename needs a directory write bit.
+        Temp tmp(writable ? dir : root, apply);
+        int fd = tmp.out.fd;
+        if (apply && (!simple(fd) || !provenance(src.fd, fd))) { ++protectedFiles; return; }
+        ++tested;
+        checkedBytes += allocated;
+        // Reuse the encoder pool across files, not the Store inode bookkeeping.
+        current()->written.clear();
+        Writer writer(fd, *current(), st.st_size);
+        Hash input;
+        writer.readFrom(src.fd, [] {}, [&](std::string_view bytes) { if (apply) input(bytes); });
+        if (!writer.finish(false)) return;
+        uint64_t after = writer.estimatedBytes();
+        struct stat out{};
+        if (apply) {
+            check(::fstat(fd, &out), "stat compressed file");
+            after = out.st_blocks * 512;
+        }
+        if (after >= allocated || (allocated - after) * 100 < allocated * percent) return;
+        if (apply) {
+            if (out.st_gid != st.st_gid)
+                check(::fchown(fd, -1, st.st_gid), "preserve group");
+            check(::fchmod(fd, st.st_mode & 0777), "preserve mode");
+            Hash output;
+            std::array<char, 65536> buf;
+            for (;;) {
+                auto n = ::read(fd, buf.data(), buf.size());
+                if (n < 0 && errno == EINTR) continue;
+                check(n, "read back compressed file");
+                if (!n) break;
+                output({buf.data(), static_cast<size_t>(n)});
+            }
+            if (input.finish() != output.finish()) throw std::runtime_error("APFS readback mismatch");
+            struct attrlist attrs{};
+            attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
+            attrs.commonattr = ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME;
+            timespec times[] = {st.st_birthtimespec, st.st_mtimespec, st.st_atimespec};
+            check(::fsetattrlist(fd, &attrs, times, sizeof(times), 0), "restore file dates");
+            check(::fstat(fd, &out), "verify compressed file");
+            if (out.st_mode != st.st_mode || out.st_uid != st.st_uid || out.st_gid != st.st_gid
+                || out.st_nlink != 1 || out.st_flags != UF_COMPRESSED || out.st_size != st.st_size
+                || !sameTime(out.st_mtimespec, st.st_mtimespec) || !sameTime(out.st_birthtimespec, st.st_birthtimespec))
+                throw std::runtime_error("unexpected APFS file metadata");
+            check(::fsync(fd), "sync compressed file");
+            if (::fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) || !same(st, now)
+                || !sameTime(st.st_ctimespec, now.st_ctimespec) || !privateBlocks(src.fd, allocated)
+                || ::fstatat(tmp.parent, tmp.name.c_str(), &now, AT_SYMLINK_NOFOLLOW) || !same(out, now)) {
+                ++busy;
+                return;
+            }
+            struct stat parent{};
+            if (!writable) {
+                check(::fstat(dir, &parent), "stat protected directory");
+                if (parent.st_uid != ::geteuid() || (parent.st_mode & 07222)
+                    || parent.st_flags || !simple(dir)) { ++protectedFiles; return; }
+                check(::fchmod(dir, (parent.st_mode & 0777) | S_IWUSR), "unlock owned directory");
+            }
+            const int rc = ::renameatx_np(tmp.parent, tmp.name.c_str(), dir, name, RENAME_SWAP);
+            const int savedError = errno;
+            // Never unlink a concurrent replacement or an unverified original.
+            if (!rc) tmp.discard = false;
+            if (!writable)
+                check(::fchmod(dir, parent.st_mode & 0777), "restore directory permissions");
+            if (rc) throw std::system_error(savedError, std::generic_category(), "swap compressed file");
+            if (::fstatat(tmp.parent, tmp.name.c_str(), &now, AT_SYMLINK_NOFOLLOW) || !same(st, now)
+                || ::fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) || !same(out, now))
+                throw std::runtime_error("unexpected swap; inspect retained " + tmp.name);
+            check(::unlinkat(tmp.parent, tmp.name.c_str(), 0), "retire verified original");
+        }
+        ++passed;
+        saved += allocated - after;
+    }
+
+    void visit(int dir)
+    {
+        struct stat parent{};
+        check(::fstat(dir, &parent), "stat directory");
+        if (parent.st_dev != device || parent.st_uid != ::geteuid() || (parent.st_mode & 0022))
+            { ++protectedFiles; return; }
+        std::vector<std::string> names;
+        std::unique_ptr<DIR, decltype(&closedir)> entries(::fdopendir(::dup(dir)), closedir);
+        if (!entries) check(-1, "open directory");
+        while (true) {
+            errno = 0;
+            auto *e = ::readdir(entries.get());
+            if (!e) { if (errno) check(-1, "enumerate directory"); break; }
+            std::string name(e->d_name);
+            if (name == "." || name == ".." || name == ".git" || name.ends_with(".app")
+                || name.starts_with(".apfs-compact-")) continue;
+            names.emplace_back(std::move(name));
+        }
+        entries.reset();
+        for (auto &name : names) {
+            if (full()) break;
+            struct stat st{};
+            if (::fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) { ++busy; continue; }
+            if (st.st_dev != device) continue;
+            if (S_ISREG(st.st_mode)) process(dir, name.c_str(), st, parent.st_mode & S_IWUSR);
+            if (S_ISDIR(st.st_mode)) {
+                Fd child(::openat(dir, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+                if (child.fd >= 0) visit(child.fd);
+                else ++busy;
+            }
+        }
+    }
+};
+
+inline int run(char **argv)
+{
+    if (!::geteuid()) throw std::runtime_error("compact must run unprivileged");
+    Fd root(::open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC));
+    check(root.fd, "open compact root without symlinks");
+    struct statfs fs{};
+    struct stat st{};
+    check(::fstatfs(root.fd, &fs), "check APFS volume");
+    check(::fstat(root.fd, &st), "check compact root");
+    if (std::strcmp(fs.f_fstypename,"apfs") || fs.f_bsize != 4096
+        || st.st_uid != ::geteuid() || st.st_mode & 0022 || !std::strcmp(fs.f_mntonname, "/nix"))
+        throw std::runtime_error("expected an owned, non-shared directory on 4 KiB APFS outside /nix");
+    Job job{std::string_view(argv[3]) == "apply", std::string_view(argv[4]) == "cache",
+        std::string_view(argv[8]) == "unlock", root.fd, std::stoll(argv[5]), std::stoull(argv[6]), std::stoull(argv[7]), st.st_dev};
+    if (job.apply && job.unlock && !(st.st_mode & S_IWUSR))
+        throw std::runtime_error("select a writable staging root for protected children");
+    if (job.percent > 100) throw std::runtime_error("bad minimum saving");
+    setenv("NIX_APFS_NAR", "1", 1);
+    Session session;
+    job.visit(root.fd);
+    std::cout << "{\"mode\":\"" << (job.apply ? "apply" : "estimate") << "\",\"files\":" << job.files
+        << ",\"tested\":" << job.tested << ",\"tested_bytes\":" << job.checkedBytes
+        << ",\"profitable\":" << job.passed << ",\"saved_bytes\":" << job.saved
+        << ",\"shared\":" << job.shared << ",\"protected\":" << job.protectedFiles
+        << ",\"busy\":" << job.busy << ",\"readonly_parent\":" << job.locked << "}\n";
+    return 0;
+}
+}

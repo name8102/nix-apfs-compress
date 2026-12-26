@@ -43,14 +43,14 @@ def has_acl(p):
     return False
 
 
-def validate_member(p, s):
+def validate_member(p, s, *, indexed=False):
     mode = s.st_mode
     if s.st_uid != 0 or s.st_gid not in (0, build_gid()):
         raise Skip("noncanonical uid/gid")
     if stat.S_ISDIR(mode):
         valid = stat.S_IMODE(mode) == 0o555
     elif stat.S_ISREG(mode):
-        valid = stat.S_IMODE(mode) in (0o444, 0o555) and s.st_nlink == 1
+        valid = stat.S_IMODE(mode) in (0o444, 0o555) and (indexed or s.st_nlink == 1)
     else:
         valid = stat.S_ISLNK(mode) and s.st_nlink == 1
     if not valid or p.name.startswith("._") or has_acl(p):

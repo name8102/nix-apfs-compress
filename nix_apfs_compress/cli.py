@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from . import apfs
 from .engine import Policy, worker
 from .lab import lab
 from .store import Busy, Invalid, Store
@@ -77,6 +78,37 @@ def parser():
             c.add_argument(
                 "--reconcile", type=positive, default=900, help="seconds between repair checks"
             )
+    compact = commands.add_parser(
+        "compact", help="Estimate APFS savings on cold files outside Nix; no writes by default"
+    )
+    compact.add_argument("directory", type=Path)
+    compact.add_argument(
+        "--min-days", type=int, default=30, help="minimum modification age in days"
+    )
+    compact.add_argument("--min-percent", type=int, default=10)
+    compact.add_argument("--limit", type=positive, help="maximum files to encode")
+    compact.add_argument(
+        "--cache",
+        action="store_true",
+        help="include writable files only in a quiescent, disposable cache",
+    )
+    compact.add_argument(
+        "--apply",
+        action="store_true",
+        help="replace verified files in place; stop writers first",
+    )
+    compact.add_argument(
+        "--unlock-parents",
+        action="store_true",
+        help="temporarily grant owner write on read-only subdirectories for atomic swaps",
+    )
+    links = commands.add_parser(
+        "repack-links", help="Re-encode indexed 4097–16383 byte files, then let Nix relink"
+    )
+    links.add_argument("--all-sizes", action="store_true", help="include all eligible sizes")
+    links.add_argument(
+        "--limit", type=positive, help="bound candidates; relinking is store-wide"
+    )
     backfill = commands.add_parser("backfill", help="Compress existing system paths once")
     targets = backfill.add_mutually_exclusive_group()
     targets.add_argument("--path", type=Path, help="only process this exact registered path")
@@ -87,6 +119,35 @@ def parser():
     )
     targets.add_argument("--limit", type=positive, help="maximum paths this pass")
     return p
+
+
+def compact(args):
+    if sys.platform != "darwin" or os.geteuid() == 0:
+        raise Invalid("compact requires an unprivileged macOS user")
+    root = Path(os.path.abspath(args.directory))
+    if (
+        root == Path.home()
+        or root.is_relative_to("/nix")
+        or root == Path("/")
+        or any(part == ".git" or part.endswith(".app") for part in root.parts)
+    ):
+        raise Invalid("select an explicit directory outside the Nix Store")
+    if not 0 <= args.min_days <= 36500:
+        raise Invalid("min-days must be between 0 and 36500")
+    policy = Policy(min_percent=args.min_percent)
+    command = [
+        apfs.encoder(),
+        "compact",
+        root,
+        "apply" if args.apply else "estimate",
+        "cache" if args.cache else "readonly",
+        str(int(time.time()) - 86400 * args.min_days),
+        str(args.limit or 0),
+        str(policy.min_percent),
+        "unlock" if args.unlock_parents else "keep",
+    ]
+    result = json.loads(apfs.run_tool(command, Path("/private/tmp")))
+    emit(directory=str(root), **result)
 
 
 def plan(args):
@@ -202,6 +263,16 @@ def watch(w, args):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "compact":
+            return compact(args)
+        if args.command == "repack-links":
+            from .backfill import POLICY, SystemStore
+            from .links import repack
+
+            with worker(SystemStore(), POLICY) as w:
+                for result in repack(w, all_sizes=args.all_sizes, limit=args.limit):
+                    emit(**result)
+            return 0
         if args.command == "backfill":
             from .backfill import POLICY, SystemStore, parallel_pass
 

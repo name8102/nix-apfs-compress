@@ -20,6 +20,9 @@ in
       "APFS encoding is disabled for this Nix version. Rebase and test the Store patch before enabling it again.";
   launchd.daemons.nix-daemon = lib.mkIf supported {
     command = lib.mkForce (lib.getExe' daemon "nix-daemon");
-    serviceConfig.EnvironmentVariables.NIX_APFS_NAR = "1";
+    serviceConfig.EnvironmentVariables = {
+      NIX_APFS_NAR = "1";
+      NIX_APFS_RELINK = "1";
+    };
   };
 }

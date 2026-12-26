@@ -33,10 +33,16 @@ static void exercise(size_t n, std::mt19937 &rng, bool random)
         writer->append(part);
         rest.remove_prefix(part.size());
     }
-    writer->finish();
-    assert(preserve(name));
-    assert(session.logical == n && session.blocks == (n + 65535) / 65536);
-    assert(session.index == 16 + 4 * (session.blocks + 1));
+    const bool buffered = writer->buffered();
+    const bool encoded = writer->finish();
+    assert(encoded == (!random || !buffered));
+    assert(preserve(name) == encoded);
+    if (encoded) {
+        assert(session.logical == n && session.blocks == (n + 65535) / 65536);
+        assert(session.index == 16 + 4 * (session.blocks + 1));
+    } else {
+        assert(!session.logical && !session.blocks && !session.index);
+    }
     assert(close(fd) == 0);
     fd = open(name, O_RDONLY);
     assert(fd >= 0);

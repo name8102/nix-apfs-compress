@@ -22,6 +22,7 @@ class NativeBackfill(unittest.TestCase):
                 "single-block": b"X" * 4096,
                 "random": os.urandom(1024 * 1024),
                 "inline-overflow": os.urandom(16383),
+                "spill": os.urandom(5000) + bytes(9000),
             }
             for name, data in files.items():
                 (root / name).write_bytes(data)
@@ -35,7 +36,7 @@ class NativeBackfill(unittest.TestCase):
             with worker(t.store) as w:
                 w.state.configure(t.store, False, vars(w.policy))
                 (second,) = w.cycle(full=True)
-                self.assertEqual((second["inline_files"], second["fork_files"]), (2, 0))
+                self.assertEqual((second["inline_files"], second["fork_files"]), (2, 1))
                 self.assertFalse(list(w.cycle(full=True)))
                 self.assertEqual(w.process(a)["status"], "skipped")
             for name, data in files.items():
@@ -43,7 +44,7 @@ class NativeBackfill(unittest.TestCase):
                 self.assertEqual(p.read_bytes(), data)
                 self.assertEqual(
                     bool(p.stat().st_flags & stat.UF_COMPRESSED),
-                    name in {"large", "inline", "tiny"},
+                    name in {"large", "inline", "tiny", "spill"},
                     name,
                 )
             self.assertTrue(os.access(t.path(a) / "inline", os.X_OK))

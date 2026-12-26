@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <string>
+#include "cold.hh"
 
 namespace fs = std::filesystem;
 namespace nix::apfsNar {
@@ -54,7 +55,7 @@ struct Backfill {
         File dst(tmp, O_WRONLY | O_CREAT | O_EXCL);
         auto writer = Writer::start(dst.fd, st.st_size);
         if (!writer || !writer->fromFile(src.fd, [] {})) {
-            check(::unlink(tmp), "discard inline overflow");
+            check(::unlink(tmp), "discard unprofitable encoding");
             return;
         }
         check(::fchown(dst.fd, st.st_uid, st.st_gid), "restore owner");
@@ -80,13 +81,14 @@ struct Backfill {
         check(::rename(tmp, path.c_str()), "replace cloned file");
         if (!parent.empty() && !(dir.st_mode & S_IWUSR))
             check(::chmod(parent.c_str(), dir.st_mode & 0777), "restore parent");
-        if (st.st_size < 16384) ++inlined;
-        else ++forked;
+        if (writer->usedFork()) ++forked;
+        else ++inlined;
     }
 };
 
 int main(int argc, char **argv)
 try {
+    if (argc == 9 && std::string_view(argv[1]) == "compact") return cold::run(argv);
     if (argc != 4) throw std::runtime_error("expected worker directory, minimum size and percent");
     File work(argv[1], O_RDONLY | O_DIRECTORY);
     struct stat st{};

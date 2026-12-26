@@ -34,6 +34,8 @@ done
 python3 -B native/test_nix35.py --stock --binary /run/current-system/sw
 python3 -B native/test_nix35.py --binary "$bin"
 python3 -B native/edge35.py "$bin"
+python3 -B build.py
+NIX_APFS_TEST_PACKAGE="$bin" python3 -B -m unittest tests.test_links tests.test_cold
 python3 -B native/fault35.py "$bin"
 if [ -n "$system" ]; then
     python3 -B native/launch35.py "$bin" "$system"

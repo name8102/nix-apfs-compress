@@ -245,6 +245,14 @@ edit(
     "optimise-store.cc",
     ("namespace nix {", '#include "apfs-links.hh"\n\nnamespace nix {'),
     (
+        """        std::filesystem::create_hard_link(linkPath, tempLink);
+        inodeHash.insert(st.st_ino);""",
+        """        std::filesystem::create_hard_link(linkPath, tempLink);
+        // Only the anchor inode is indexed. The outgoing inode may still
+        // have other references after replacing a shared representation.
+        inodeHash.insert(stLink->st_ino);""",
+    ),
+    (
         "Hash hash = " + hash_file + ";",
         """Hash hash = [&]() {
 #ifdef __APPLE__

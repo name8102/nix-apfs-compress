@@ -80,7 +80,10 @@ class Writer {
     static constexpr size_t forkThreshold = 16384;
     struct Header { uint32_t magic, type; uint64_t length; };
     static_assert(sizeof(Header) == 16);
+    // A negative fd is an explicit sizing pass for the offline inventory.
+    // Store callers always use start(), which validates a live APFS fd.
     int fd;
+    uint64_t predicted = 0;
     Session &session;
     const uint64_t size;
     uint64_t remaining;
@@ -113,11 +116,13 @@ class Writer {
             w.scratch.get() + i * w.scratchBytes, COMPRESSION_LZFSE);
     }
 
-    void emit()
+    bool emit(bool encoded = false)
     {
         const size_t count = (used + chunk - 1) / chunk;
-        if (count == 1) encode(this, 0);
-        else session.pool.apply(count, this, encode);
+        if (!encoded) {
+            if (count == 1) encode(this, 0);
+            else session.pool.apply(count, this, encode);
+        }
 
         // BatchPool completes before return. Pack in order and submit one
         // resource-fork write. The packed prefix cannot overlap a later slot.
@@ -127,15 +132,36 @@ class Writer {
             const auto n = lengths[i];
             if (!n || n > UINT32_MAX - offsets.back())
                 throw std::runtime_error("invalid APFS NAR block length");
-            if (i) std::memmove(output.get() + packed, output.get() + i * chunk * 2, n);
+            if (fd >= 0 && i) std::memmove(output.get() + packed, output.get() + i * chunk * 2, n);
             packed += n;
             offsets.push_back(offsets.back() + static_cast<uint32_t>(n));
         }
-        check(::fsetxattr(fd, "com.apple.ResourceFork", output.get(), packed,
-            start, 0), "write APFS NAR batch");
+        // Only a complete first batch still has the entire original. Require
+        // at least one 4 KiB block saved including the resource-fork index.
+        if (buffered() && offsets.back() > ((size - 1) & ~uint64_t(4095))) return false;
+        if (fd >= 0)
+            check(::fsetxattr(fd, "com.apple.ResourceFork", output.get(), packed,
+                start, 0), "write APFS NAR batch");
         session.payload += packed;
         session.blocks += count;
         used = 0;
+        return true;
+    }
+
+    bool plain(bool writePlain)
+    {
+        if (!buffered()) throw std::runtime_error("incomplete APFS fallback");
+        if (writePlain) {
+            size_t pos = 0;
+            while (pos < used) {
+                auto rc = ::write(fd, input.get() + pos, used - pos);
+                if (rc < 0 && errno == EINTR) continue;
+                check(rc, "write uncompressed APFS file");
+                if (!rc) throw std::runtime_error("short APFS fallback write");
+                pos += rc;
+            }
+        }
+        return false;
     }
 
 public:
@@ -185,40 +211,36 @@ public:
 
     bool buffered() const { return used == size; }
 
-    // Small files fit in the first batch. Never allocate a resource fork
-    // for them; when the inline budget is exceeded retain the original bytes.
+    uint64_t estimatedBytes() const { return predicted; }
+    bool usedFork() const { return offsets.size() > 1; }
+
     bool finish(bool writePlain = true)
     {
         if (remaining) throw std::runtime_error("short NAR contents");
         size_t indexBytes = sizeof(Header);
-        if (size < forkThreshold) {
-            auto *payload = output.get() + sizeof(Header);
-            const bool tiny = size < 512;
-            size_t n;
-            if (tiny) {
-                // A complete zlib stream must fit in the zero-block attribute.
-                uLongf bytes = 128 - sizeof(Header);
-                const int rc = ::compress2(payload, &bytes, input.get(), used, 6);
-                if (rc != Z_OK && rc != Z_BUF_ERROR)
-                    throw std::runtime_error("APFS inline zlib encoding failed");
-                n = rc == Z_OK ? bytes : 0;
-            } else {
-                n = compression_encode_buffer(payload, 3802 - sizeof(Header),
-                    input.get(), used, scratch.get(), COMPRESSION_LZFSE);
+        const bool tiny = size < 512;
+        const bool small = size < forkThreshold;
+        size_t n = 0;
+        auto *payload = output.get() + sizeof(Header);
+        if (tiny) {
+            uLongf bytes = 128 - sizeof(Header);
+            const int rc = ::compress2(payload, &bytes, input.get(), used, 6);
+            if (rc == Z_BUF_ERROR) return plain(writePlain);
+            if (rc != Z_OK) throw std::runtime_error("APFS inline zlib encoding failed");
+            n = bytes;
+        } else if (small) {
+            // A single LZFSE stream works in both type 11 and type 12.
+            // Encode once at full capacity, then choose the container.
+            encode(this, 0);
+            n = lengths[0];
+            if (!n) throw std::runtime_error("APFS inline LZFSE encoding failed");
+        }
+        if (small && n <= 3802 - sizeof(Header)) {
+            if (fd < 0) {
+                predicted = sizeof(Header) + n <= 128 ? 0 : 4096;
+                return true;
             }
-            if (!n) {
-                if (writePlain) {
-                    size_t pos = 0;
-                    while (pos < used) {
-                        auto rc = ::write(fd, input.get() + pos, used - pos);
-                        if (rc < 0 && errno == EINTR) continue;
-                        check(rc, "write uncompressed small file");
-                        if (!rc) throw std::runtime_error("short APFS fallback write");
-                        pos += rc;
-                    }
-                }
-                return false;
-            }
+            if (!tiny) std::memmove(payload, output.get(), n);
             Header h{0x636d7066,tiny ? 3u : 11u,size};
             std::memcpy(output.get(), &h, sizeof(h));
             check(::fsetxattr(fd,"com.apple.decmpfs",output.get(),sizeof(h)+n,0,XATTR_CREATE),
@@ -226,9 +248,13 @@ public:
             session.payload += n;
             ++session.blocks;
         } else {
-            if (used) emit();
+            if (used && !emit(small)) return plain(writePlain);
             const auto bytes = offsets.size()*sizeof(uint32_t);
             if (offsets.front()!=bytes) throw std::runtime_error("APFS NAR index mismatch");
+            if (fd < 0) {
+                predicted = (uint64_t(offsets.back()) + 4095) & ~uint64_t(4095);
+                return true;
+            }
             check(::fsetxattr(fd,"com.apple.ResourceFork",offsets.data(),bytes,0,0),
                 "write APFS NAR index");
             Header h{0x636d7066,12,size};

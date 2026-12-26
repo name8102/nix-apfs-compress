@@ -36,8 +36,22 @@ def check(binary, d):
         verify(result)
         return result
 
+    noise = d / "incompressible"
+    noise.write_bytes(os.urandom(256 * 1024))
+    raw = add(noise)
+    assert not raw.stat().st_flags & stat.UF_COMPRESSED
+    assert raw.stat().st_blocks <= noise.stat().st_blocks
+    assert raw.read_bytes() == noise.read_bytes()
+    overflow = d / "inline-overflow"
+    overflow.write_bytes(os.urandom(5000) + bytes(9000))
+    spilled = add(overflow)
+    assert spilled.stat().st_flags & stat.UF_COMPRESSED
+    assert spilled.stat().st_blocks * 512 == 8192
+    assert spilled.read_bytes() == overflow.read_bytes()
+    print("buffered noise saved as plain, inline overflow saved in two fork blocks", flush=True)
+
     random = d / "low-gain"
-    random.write_bytes(os.urandom(256 * 1024))
+    random.write_bytes(os.urandom(220 * 1024) + bytes(36 * 1024))
     writes = []
     for trial in range(3):
         r = run([MEASURE, cli, "--add", random], env)
@@ -105,7 +119,7 @@ def check(binary, d):
         verify(p)
         for f in inputs.iterdir():
             data = p / f.name
-            expected = f.name.startswith("inline") or f.name == "1" or int(f.name) >= 16384
+            expected = f.name.startswith("inline") or f.name == "1" or int(f.name) > 524288
             assert bool(data.stat().st_flags & stat.UF_COMPRESSED) == expected, f.name
             assert data.read_bytes() == f.read_bytes()
 
