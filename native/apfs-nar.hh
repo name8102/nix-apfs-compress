@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <compression.h>
+#include <zlib.h>
 #include "nix35-pool.hh"
 #include <unistd.h>
 #include <cstdint>
@@ -138,7 +139,7 @@ class Writer {
 public:
     static bool accepts(uint64_t n)
     {
-        // On 4 KiB APFS a type-11 attribute over 128 B costs a whole block.
+        // On 4 KiB APFS an inline attribute over 128 B costs a whole block.
         return (n && n < 512) || (n > 4096 && n <= 0x7ff00000ULL);
     }
 
@@ -187,9 +188,20 @@ public:
         if (remaining) throw std::runtime_error("short NAR contents");
         size_t indexBytes = sizeof(Header);
         if (size < forkThreshold) {
-            const size_t limit = size < 512 ? 128 : 3802;
-            const auto n = compression_encode_buffer(output.get() + sizeof(Header),
-                limit - sizeof(Header), input.get(), used, scratch.get(), COMPRESSION_LZFSE);
+            auto *payload = output.get() + sizeof(Header);
+            const bool tiny = size < 512;
+            size_t n;
+            if (tiny) {
+                // A complete zlib stream must fit in the zero-block attribute.
+                uLongf bytes = 128 - sizeof(Header);
+                const int rc = ::compress2(payload, &bytes, input.get(), used, 6);
+                if (rc != Z_OK && rc != Z_BUF_ERROR)
+                    throw std::runtime_error("APFS inline zlib encoding failed");
+                n = rc == Z_OK ? bytes : 0;
+            } else {
+                n = compression_encode_buffer(payload, 3802 - sizeof(Header),
+                    input.get(), used, scratch.get(), COMPRESSION_LZFSE);
+            }
             if (!n) {
                 if (writePlain) {
                     size_t pos = 0;
@@ -203,7 +215,7 @@ public:
                 }
                 return false;
             }
-            Header h{0x636d7066,11,size};
+            Header h{0x636d7066,tiny ? 3u : 11u,size};
             std::memcpy(output.get(), &h, sizeof(h));
             check(::fsetxattr(fd,"com.apple.decmpfs",output.get(),sizeof(h)+n,0,XATTR_CREATE),
                 "write inline APFS data");

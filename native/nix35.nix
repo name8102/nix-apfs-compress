@@ -7,6 +7,7 @@ let
   patched = components.overrideScope (
     _final: prev: {
       nix-store = prev.nix-store.overrideAttrs (old: {
+        buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zlib ];
         patches = (old.patches or [ ]) ++ [ patch ];
         patchFlags = [ "-p3" ];
       });

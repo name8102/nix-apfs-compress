@@ -13,7 +13,7 @@
 | 读取、执行、GC | 读取和解压由 macOS 处理。无常驻压缩进程。GC 沿用 Nix 的路径锁、临时根和 `tmp-` 目录锁。 |
 | 原始 Flat 字节流、绕过 daemon 的原版 LocalStore、已有包 | 不做全库扫描或补压。采用 Flat 内容地址、经 NAR 传输的对象仍可压缩。 |
 
-三条路径共用 [Writer](../native/apfs-nar.hh)。小于 16 KiB 的文件使用[按分配块筛选的类型 11 内联策略](inline.md)，超限保留原文。大文件覆盖 APFS 上大小为 16 KiB 至 `0x7ff00000` 字节的普通文件。每块 64 KiB，LZFSE 类型 12。每个正在编码的操作最多同时处理 8 块，调用线程也参与工作。偏移表每块 4 字节，文件尾部不需要补齐到块长。编码数据直接写入资源分支，最后写入索引、`com.apple.decmpfs` 和 `UF_COMPRESSED`。不另存整份未压缩文件。内核回读仍有成本。
+三条路径共用 [Writer](../native/apfs-nar.hh)。1–511 B 用 zlib 类型 3，4,097–16,383 B 用 LZFSE 类型 11，见[内联策略](inline.md)，超限保留原文。大文件覆盖 APFS 上大小为 16 KiB 至 `0x7ff00000` 字节的普通文件。每块 64 KiB，LZFSE 类型 12。每个正在编码的操作最多同时处理 8 块，调用线程也参与工作。偏移表每块 4 字节，文件尾部不需要补齐到块长。编码数据直接写入资源分支，最后写入索引、`com.apple.decmpfs` 和 `UF_COMPRESSED`。不另存整份未压缩文件。内核回读仍有成本。
 
 本地构建只替换分配块减少的文件。NAR 大文件流式导入不保留原文，压缩率低时仍保留压缩表示。256 KiB 随机文件实测分配 260 KiB。真正的编码或写入失败会终止此次操作。没有未压缩重试，也不会用损坏的内容覆盖有效路径。
 
@@ -46,7 +46,7 @@ sh native/validate35.sh
 - `--cross-uid` 通过现有 Nix 申请一次本地测试构建。普通客户端连接构建用户启动的独立 daemon，不新增系统账户。会在真实 Store 增加一个正常的测试派生和小型报告。
 - `--bench` 增加真实闭包、并发、单文件与热缓存读取测试。每次新建 `build/nix35/trials.*` 保存原始数据。
 
-`native/patch35.py` 从 Nix 2.35.6 源码树重新生成 [补丁](../patches/nix-2.35.6.patch)。传入源码根目录作为第一个参数。从源码根目录应用时使用 `-p1`，模块化 Nixpkgs 中的 `src/libstore` 使用 `-p3`。补丁只链接 macOS 自带的 Compression.framework 对应的 libcompression。共享编码器使用每次导入独立、在工作进程中建立的 C++ 线程池。不要把旧实验版补丁部署到派生工作进程的 daemon。
+`native/patch35.py` 从 Nix 2.35.6 源码树重新生成 [补丁](../patches/nix-2.35.6.patch)。传入源码根目录作为第一个参数。从源码根目录应用时使用 `-p1`，模块化 Nixpkgs 中的 `src/libstore` 使用 `-p3`。补丁链接 libcompression 和 zlib。共享编码器使用每次导入独立、在工作进程中建立的 C++ 线程池。不要把旧实验版补丁部署到派生工作进程的 daemon。
 
 ## 历史验证记录（内联支持之前）
 

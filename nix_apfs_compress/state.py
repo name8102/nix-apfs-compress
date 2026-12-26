@@ -45,6 +45,8 @@ class State:
             last = store.query("id=(SELECT max(id) FROM ValidPaths)")
             baseline = {"database": key, "after": last[0].id if last else 0}
             self.put("baseline", baseline)
+        # A new codec can fit previously skipped files into the same inline budget.
+        policy = {**policy, "tiny_codec": "zlib-6"}
         if self.get("policy") != policy:
             with self.db:
                 self.db.execute("UPDATE jobs SET status='pending',saved=0,reason=''")

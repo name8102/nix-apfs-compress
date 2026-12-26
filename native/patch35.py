@@ -47,7 +47,7 @@ edit(
     "meson.build",
     (
         "  link_args : linker_export_flags,",
-        "  link_args : linker_export_flags + (host_machine.system() == 'darwin' ? ['-lcompression'] : []),",
+        "  link_args : linker_export_flags + (host_machine.system() == 'darwin' ? ['-lcompression', '-lz'] : []),",
     ),
 )
 # Clearing UF_COMPRESSED can expose an empty data fork. This also affects

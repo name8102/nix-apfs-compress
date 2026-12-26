@@ -39,7 +39,7 @@
 ```sh
 cd build/nar
 clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-  ../../native/check-writer.cc -lcompression -o check-writer
+  ../../native/check-writer.cc -lcompression -lz -o check-writer
 ./check-writer
 for p in lix nix; do
   TEST_INTERRUPT=1 python3 ../../native/bench.py "$p"

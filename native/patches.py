@@ -90,7 +90,7 @@ apfsNar::Session *& apfsNar::current()
             "libutil/meson.build",
             (
                 "  libutil_settings_headers,\n  dependencies : [",
-                "  libutil_settings_headers,\n  link_args : host_machine.system() == 'darwin' ? ['-lcompression'] : [],\n  dependencies : [",
+                "  libutil_settings_headers,\n  link_args : host_machine.system() == 'darwin' ? ['-lcompression', '-lz'] : [],\n  dependencies : [",
             ),
         )
     else:
@@ -134,7 +134,7 @@ void RestoreRegularFile::isExecutable""",
             "libutil/meson.build",
             (
                 "link_args: linker_export_flags,",
-                "link_args: linker_export_flags + (host_machine.system() == 'darwin' ? ['-lcompression'] : []),",
+                "link_args: linker_export_flags + (host_machine.system() == 'darwin' ? ['-lcompression', '-lz'] : []),",
             ),
         )
     inc = ("namespace nix {\n", '#include "../libutil/apfs-nar.hh"\n\nnamespace nix {\n')

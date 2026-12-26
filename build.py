@@ -22,6 +22,7 @@ def build():
             "-Werror",
             root / "native/backfill.cc",
             "-lcompression",
+            "-lz",
             "-o",
             helper.with_suffix(".tmp"),
         ],

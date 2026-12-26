@@ -1,6 +1,8 @@
+import ctypes
 import os
 import stat
 import unittest
+import zlib
 
 from nix_apfs_compress.backfill import parallel_pass
 from nix_apfs_compress.engine import Policy, worker
@@ -77,5 +79,18 @@ class NativeBackfill(unittest.TestCase):
                 self.assertEqual(
                     outcome["status"], "compressed" if result else "skipped", outcome
                 )
-                self.assertEqual(t.path(item).read_bytes(), src.read_bytes())
+                path = t.path(item)
+                self.assertEqual(path.read_bytes(), src.read_bytes())
+                if result:
+                    buf = ctypes.create_string_buffer(3802)
+                    count = ctypes.CDLL(None).getxattr(
+                        os.fsencode(path), b"com.apple.decmpfs", buf, len(buf), 0, 0x20
+                    )  # XATTR_SHOWCOMPRESSION
+                    self.assertGreaterEqual(count, 16)
+                    kind = int.from_bytes(buf.raw[4:8], "little")
+                    self.assertEqual(kind, 3 if n < 512 else 11 if n < 16384 else 12)
+                    if kind == 3:
+                        self.assertLessEqual(count, 128)
+                        self.assertEqual(path.stat().st_blocks, 0)
+                        self.assertEqual(zlib.decompress(buf.raw[16:count]), src.read_bytes())
             t.verify()

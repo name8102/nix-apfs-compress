@@ -2,10 +2,11 @@
   lib,
   stdenv,
   python3,
+  zlib,
 }:
 stdenv.mkDerivation {
   pname = "nix-apfs-compress";
-  version = "0.4.0";
+  version = "0.4.1";
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -17,6 +18,7 @@ stdenv.mkDerivation {
     ];
   };
 
+  buildInputs = [ zlib ];
   nativeBuildInputs = [ python3 ];
   buildPhase = "python3 build.py";
   installPhase = ''
