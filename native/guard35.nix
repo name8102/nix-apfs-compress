@@ -54,7 +54,8 @@ assert
     NIX_APFS_NAR = "1";
   };
 assert enabled.warnings == 0;
-assert run pkgs (official // { version = "2.35.7"; }) == disabled;
+assert run pkgs (official // { version = "2.35.7+2"; }) == enabled;
+assert run pkgs (official // { version = "2.36.0"; }) == disabled;
 assert run pkgs (official // { outPath = "/different"; }) == disabled;
 assert run (pkgs // { nixVersions = { }; }) official == disabled;
 assert run (pkgs // { stdenv.hostPlatform.isDarwin = false; }) official == disabled;

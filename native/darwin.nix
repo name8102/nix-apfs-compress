@@ -8,11 +8,9 @@
 let
   supported =
     pkgs.stdenv.hostPlatform.isDarwin
-    && builtins.elem config.nix.package.version [
-      "2.35.6"
-      "2.35.6+1"
-    ]
-    && (pkgs.nixVersions.nixComponents_2_35.version or null) == "2.35.6"
+    && lib.versions.majorMinor config.nix.package.version == "2.35"
+    && pkgs.nixVersions ? nixComponents_2_35
+    && pkgs.nixVersions ? nix_2_35
     && config.nix.package.outPath == pkgs.nixVersions.nix_2_35.outPath;
   daemon = import ./nix35.nix { inherit pkgs; };
 in

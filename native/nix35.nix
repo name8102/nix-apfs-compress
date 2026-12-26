@@ -14,5 +14,5 @@ let
   );
 in
 assert pkgs.stdenv.hostPlatform.isDarwin;
-assert components.version == "2.35.6";
+assert pkgs.lib.versions.majorMinor components.version == "2.35";
 patched.nix-everything
