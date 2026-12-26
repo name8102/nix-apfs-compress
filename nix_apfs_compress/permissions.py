@@ -64,14 +64,16 @@ def validate_member(p, s):
         raise Skip("extended attributes outside the supported set")
 
 
-def trusted_node(p, *, regular=False, private=False):
+def trusted_node(p, *, regular=False, private=False, store_tool=False):
     s = p.lstat()
     good = stat.S_ISREG(s.st_mode) if regular else stat.S_ISDIR(s.st_mode)
     if (
         not good
         or s.st_uid != 0
         or s.st_mode & (0o077 if private else 0o022)
-        or (regular and s.st_nlink != 1)
+        # Nix links immutable executables into .links; mutable state must be unique.
+        or (regular and s.st_nlink != 1 and not store_tool)
+        or (store_tool and stat.S_IMODE(s.st_mode) != 0o555)
         or has_acl(p)
     ):
         raise Invalid(f"Untrusted path {p}")
@@ -98,7 +100,7 @@ def check_nix(store):
         store.var / "profiles/per-user/root",
     ]:
         trusted_node(p)
-    for tool in (DEFAULT_BIN / "nix-hash", encoder()):
+    for tool in (DEFAULT_BIN / "nix-hash", DEFAULT_BIN / "nix-store", encoder()):
         actual = tool.resolve(strict=True)
         if not actual.is_relative_to(store.dir):
             raise Invalid(f"Expected a Nix Store executable: {actual}")
@@ -106,7 +108,7 @@ def check_nix(store):
             if component == store.dir:
                 break
             trusted_node(component)
-        trusted_node(actual, regular=True)
+        trusted_node(actual, regular=True, store_tool=True)
 
 
 def check_work(store, *, create=False):

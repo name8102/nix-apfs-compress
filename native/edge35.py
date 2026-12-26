@@ -171,6 +171,48 @@ def check(binary, d):
             + "];}",
         ]
 
+    # A compressed first copy becomes the canonical .links inode for both
+    # NAR imports and later builds. The NAR executable bit is part of its key.
+    auto = dict(
+        env,
+        NIX_CONFIG=env["NIX_CONFIG"].replace(
+            "auto-optimise-store = false", "auto-optimise-store = true"
+        ),
+    )
+    first = d / "first-copy"
+    first.mkdir()
+    for name, size in [("tiny", 45), ("inline", 8192), ("fork", 196608)]:
+        (first / name).write_bytes(b"D" * size)
+    second = d / "second-copy"
+    second.mkdir()
+    for f in first.iterdir():
+        (second / f.name).write_bytes(f.read_bytes())
+    (second / "exec").write_bytes((first / "tiny").read_bytes())
+    (second / "exec").chmod(0o755)
+    one, two = [
+        Path(run([cli, "--add", source], auto).stdout.decode().strip())
+        for source in (first, second)
+    ]
+    built = Path(
+        run(build_cmd("dedup-build", f'/bin/cp -R "{first}" "$out"'), auto)
+        .stdout.decode()
+        .strip()
+    )
+    for path in (one, two, built):
+        verify(path)
+        for f in first.iterdir():
+            target = path / f.name
+            assert target.stat().st_flags & stat.UF_COMPRESSED
+            assert target.samefile(one / f.name) and target.read_bytes() == f.read_bytes()
+    assert not (two / "exec").samefile(one / "tiny")
+    run([cli, "--delete", two], env)
+    verify(one)
+    verify(built)
+    print(
+        "compressed NAR and build share inodes; executable mode and deletion verified",
+        flush=True,
+    )
+
     hole = d / "hole"
     hole.touch()
     os.truncate(hole, 5308416)
@@ -206,7 +248,7 @@ def check(binary, d):
     cmd = build_cmd(
         "interrupted",
         f'/bin/mkdir "$out"; /bin/dd if={payload} of="$out/data" bs=65536; '
-        '/bin/dd if=/dev/zero of="$out/zeros" bs=65536 count=8'
+        '/bin/dd if=/dev/zero of="$out/zeros" bs=65536 count=8',
     )
     child = sp.Popen(cmd, env=env, stdout=sp.PIPE, stderr=sp.PIPE)
     try:

@@ -4,7 +4,19 @@
 
 [上游源码补丁](patches/nix-2.35.6.patch) · [nixpkgs 构建](native/nix35.nix) · [nix-darwin 模块](native/darwin.nix) · [隔离验证](native/validate35.sh)
 
-## 一次性补压系统 Store
+## 压缩和去重的顺序
+
+已有 Store 建议先完成更新和 GC，保持自动去重关闭，再执行：
+
+```sh
+sudo /run/current-system/sw/bin/nix-apfs-compress backfill --optimise
+```
+
+补压建立、校验并交换私有副本；所有任务完成后才通过 daemon 调用 Nix 原生去重。忙碌、错误或仍有待处理任务时不启动去重，重跑同一命令续做。按策略跳过的路径仍可参与 Nix 去重。`--optimise` 不接受 `--limit` 或 `--path`。Nix 输出的是合并文件的逻辑大小，不能与按分配块计算的压缩节省量相加。
+
+迁移完成后，在支持的 nix-darwin 主机上设置 `nix.settings.auto-optimise-store = true;`。导入和本地构建先压缩并校验，随后由 Nix 使用内容和执行位匹配 `.links`，无需定时任务。已有的索引副本可能是未压缩表示，不能保证保留所有副本中最小的那份。补压不会拆开硬链接，所以不要先去重再指望全库补压。
+
+## 单独补压系统 Store
 
 [小文件实测和阈值](docs/inline.md) · [共享编码器](native/apfs-nar.hh) · [原生补压工具](native/backfill.cc)
 

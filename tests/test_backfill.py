@@ -39,6 +39,50 @@ class Backfill(unittest.TestCase):
             w = worker.return_value.__enter__.return_value
             parallel.assert_called_once_with(w, 7, path=None)
 
+    def test_optimise_requires_completed_pass(self):
+        with (
+            patch("nix_apfs_compress.backfill.SystemStore"),
+            patch("nix_apfs_compress.cli.worker") as ctx,
+            patch("nix_apfs_compress.backfill.parallel_pass") as jobs,
+            patch("nix_apfs_compress.cli.emit"),
+            patch("sys.stderr"),
+        ):
+            w = ctx.return_value.__enter__.return_value
+            w.state.summary.return_value = {}
+            for flag in (["--limit", "1"], ["--path", "/nix/store/example"]):
+                with self.assertRaises(SystemExit):
+                    main(["backfill", "--optimise", *flag])
+            for outcome, code in [("deferred", 75), ("error", 1)]:
+                jobs.return_value = [{"status": outcome}]
+                self.assertEqual(main(["backfill", "--optimise"]), code)
+            jobs.return_value = [{"status": "compressed"}]
+            w.state.summary.return_value = {"pending": {"paths": 1}}
+            self.assertEqual(main(["backfill", "--optimise"]), 75)
+            w.state.summary.return_value = {}
+            self.assertEqual(main(["backfill"]), 0)
+            w.store.optimise.assert_not_called()
+            self.assertEqual(main(["backfill", "--optimise"]), 0)
+            w.store.optimise.assert_called_once_with(w.lease)
+
+    def test_only_immutable_store_tools_may_be_linked(self):
+        import stat
+        from unittest.mock import Mock
+
+        from nix_apfs_compress.permissions import trusted_node
+
+        tool = Mock()
+        attrs = tool.lstat.return_value
+        attrs.st_uid = 0
+        attrs.st_mode = stat.S_IFREG | 0o555
+        attrs.st_nlink = 2
+        with patch("nix_apfs_compress.permissions.has_acl", return_value=False):
+            trusted_node(tool, regular=True, store_tool=True)
+            with self.assertRaises(Invalid):
+                trusted_node(tool, regular=True)
+            attrs.st_mode |= stat.S_IWUSR
+            with self.assertRaises(Invalid):
+                trusted_node(tool, regular=True, store_tool=True)
+
     def test_size_filter_does_not_hide_replacements(self):
         store = object.__new__(SystemStore)
         with patch.object(Store, "query", return_value=[]) as query:

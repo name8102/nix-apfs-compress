@@ -4,14 +4,19 @@ import json
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from threading import Lock
 
 from .store import Invalid, Item, fingerprint
 
 
 class State:
     def __init__(self, db):
+        # Slots share one journal. Serialize complete transactions, not individual
+        # statements: a commit must never include another slot's unfinished work.
+        self.guard = Lock()
         self.db = db
         db.executescript("""
+          PRAGMA journal_mode=WAL;
           PRAGMA synchronous=FULL;
           PRAGMA fullfsync=ON;
           CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -25,11 +30,12 @@ class State:
         """)
 
     def get(self, key):
-        row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        with self.guard:
+            row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else None
 
     def put(self, key, value):
-        with self.db:
+        with self.guard, self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO settings VALUES(?,?)", (key, json.dumps(value))
             )
@@ -48,17 +54,17 @@ class State:
         # A new codec can fit previously skipped files into the same inline budget.
         policy = {**policy, "tiny_codec": "zlib-6"}
         if self.get("policy") != policy:
-            with self.db:
+            with self.guard, self.db:
                 self.db.execute("UPDATE jobs SET status='pending',saved=0,reason=''")
             self.put("policy", policy)
         return baseline
 
     def retry(self, item):
-        row = self.db.execute(
-            "SELECT attempts FROM retries WHERE name=?", (item.name,)
-        ).fetchone()
-        n = (row[0] if row else 0) + 1
-        with self.db:
+        with self.guard, self.db:
+            row = self.db.execute(
+                "SELECT attempts FROM retries WHERE name=?", (item.name,)
+            ).fetchone()
+            n = (row[0] if row else 0) + 1
             self.db.execute(
                 "INSERT OR REPLACE INTO retries VALUES(?,?,?)",
                 (item.name, time.time() + min(300, 2 ** min(n, 9)), n),
@@ -79,7 +85,7 @@ class State:
             else store.query("id>?", (floor if full else max(cursor, floor),))
         )
         changed = 0
-        with self.db:
+        with self.guard, self.db:
             if full:
                 self.db.execute("CREATE TEMP TABLE IF NOT EXISTS live(name TEXT PRIMARY KEY)")
                 self.db.execute("DELETE FROM live")
@@ -125,7 +131,7 @@ class State:
         ]
 
     def record(self, item, stamp, status, reason="", saved=0):
-        with self.db:
+        with self.guard, self.db:
             self.db.execute("DELETE FROM retries WHERE name=?", (item.name,))
             self.db.execute(
                 """UPDATE jobs SET stamp=?,status=?,reason=?,saved=?
@@ -144,5 +150,5 @@ class State:
 
 @contextmanager
 def state_file(work):
-    with closing(sqlite3.connect(work / "state.sqlite")) as db:
+    with closing(sqlite3.connect(work / "state.sqlite", check_same_thread=False)) as db:
         yield State(db)

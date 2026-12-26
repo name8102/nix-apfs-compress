@@ -12,7 +12,6 @@ from threading import Event, Lock
 from . import apfs
 from .engine import Policy, Worker
 from .permissions import check_nix, check_work
-from .state import state_file
 from .store import Invalid, Store
 
 POLICY = Policy()
@@ -39,6 +38,17 @@ class SystemStore(Store):
         if result.returncode != 113:
             raise Invalid("Cannot confirm the old launchd job is unloaded")
         check_work(self, create=True)
+
+    def optimise(self, lease):
+        # Nix owns .links, GC coordination, Darwin exclusions and atomic relinking.
+        result = subprocess.run(
+            [apfs.DEFAULT_BIN / "nix-store", "--store", "daemon", "--optimise"],
+            stdin=subprocess.DEVNULL,
+            env=apfs.clean_env(self.work),
+            pass_fds=(lease,),
+        )
+        if result.returncode:
+            raise Invalid(f"Nix Store optimisation failed ({result.returncode})")
 
     def query(self, predicate="1", args=()):
         items = super().query(predicate, args)
@@ -137,17 +147,16 @@ def parallel_pass(main, limit=None, *, path=None):
 
     def run(slot):
         try:
-            with state_file(work) as state:
-                w = Worker(main.store, state, main.lease, main.policy, slot=slot)
-                w.busy, w.verify = check, verify
-                while not stop.is_set():
-                    item = next(jobs, None)
-                    if item is None:
-                        break
-                    event = w.process(item)
-                    if event["status"] in ("error", "deferred"):
-                        state.retry(item)
-                    events.put(event)
+            w = Worker(main.store, main.state, main.lease, main.policy, slot=slot)
+            w.busy, w.verify = check, verify
+            while not stop.is_set():
+                item = next(jobs, None)
+                if item is None:
+                    break
+                event = w.process(item)
+                if event["status"] in ("error", "deferred"):
+                    main.state.retry(item)
+                events.put(event)
         except BaseException:
             stop.set()
             raise

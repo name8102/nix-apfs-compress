@@ -124,7 +124,9 @@ class Store:
             raise Invalid("Workspace must be on the store's filesystem")
 
     def query(self, predicate="1", args=()):
-        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        with closing(
+            sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True, timeout=30)
+        ) as db:
             db.execute("PRAGMA query_only=ON")
             return [
                 Item.row(*row)

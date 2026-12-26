@@ -80,6 +80,11 @@ def parser():
     backfill = commands.add_parser("backfill", help="Compress existing system paths once")
     targets = backfill.add_mutually_exclusive_group()
     targets.add_argument("--path", type=Path, help="only process this exact registered path")
+    targets.add_argument(
+        "--optimise",
+        action="store_true",
+        help="hard-link duplicates only after a complete successful system pass",
+    )
     targets.add_argument("--limit", type=positive, help="maximum paths this pass")
     return p
 
@@ -203,7 +208,14 @@ def main(argv=None):
             with worker(SystemStore(), POLICY) as w:
                 status = report(parallel_pass(w, args.limit, path=args.path))
                 if args.path is None:
-                    emit(summary=w.state.summary())
+                    summary = w.state.summary()
+                    emit(summary=summary)
+                    if args.optimise and not status:
+                        if summary.get("pending"):
+                            raise Busy("Compression still pending; not optimising")
+                        emit(phase="optimise", status="started")
+                        w.store.optimise(w.lease)
+                        emit(phase="optimise", status="complete")
                 return status
         if args.command == "plan":
             plan(args)
