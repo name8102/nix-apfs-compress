@@ -1,5 +1,32 @@
 # Import benchmarks
 
+## RC4 results
+
+We imported jq, ripgrep, Nix and their dependencies from a signed local
+cache into a fresh Store. Both runs verified the same manifest: 61 paths,
+1,291 files and 132,557,082 logical bytes. RC4 compressed 568 files.
+APFS allocated **90.55 MiB less space (69.7%)** before any
+deduplication. This measures allocated file space, not volume free space.
+
+| Median | Stock Nix | RC4, width 8 |
+| --- | ---: | ---: |
+| Allocated file space | 129.95 MiB | 39.40 MiB |
+| Import via daemon, one client | 0.490 s | 0.880 s |
+| Warm `jq -n '3+4'` | 3.576 ms | 3.573 ms |
+| Warm `rg --version` | 3.397 ms | 3.367 ms |
+| Warm `nix --version` | 44.263 ms | 44.192 ms |
+| Verify all 61 paths | 88.548 ms | 89.999 ms |
+
+Import times use five trials after warm-up. The [read tests](../native/read35.py)
+alternate between the two Stores, with 30 pairs per command and 10 pairs for
+verification. These short commands measure warm launches, not cold starts or
+sustained reads. The import cost depends on the workload and the cache.
+
+To reproduce, run `nix develop -c sh native/validate35.sh --bench` at
+[RC4](https://github.com/name8102/nix-apfs-compress/commit/fff063ad274fbccb8ba316cb744b1e4bebe6b0ee)
+on an idle machine. Test host: Apple M4 Pro, macOS 27.0.1, 4 KiB APFS,
+Nix 2.35.6+1.
+
 ## RC1 measurements
 
 Apple M4 Pro, macOS 27.0.1, 4 KiB APFS. Inputs: [flake.lock](../flake.lock).

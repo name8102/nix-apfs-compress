@@ -1,6 +1,6 @@
 # nix-apfs-compress 0.9.0rc4
 
-A private release candidate for multi-user Nix on Apple Silicon Macs with APFS.
+A release candidate for multi-user Nix on Apple Silicon Macs with APFS.
 The nix-darwin module is opt-in. It changes the privileged daemon, not the
 client, and does not start a migration or a background job.
 
@@ -16,7 +16,10 @@ client, and does not start a migration or a background job.
 - The CLI can inventory a Store, backfill existing paths, repack indexed
   files and compact selected cold caches. Existing files can be left alone.
 
-## Choose an artifact
+## Candidate archives
+
+For installation from the public repository, use the [quick start](../README.md).
+The following instructions apply if you have a matching pair of test archives.
 
 Check the expected revision and SHA-256 values with the maintainer. Download
 both archives and the matching checksum file from **one** build into an empty

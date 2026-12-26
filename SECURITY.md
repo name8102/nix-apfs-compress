@@ -1,11 +1,10 @@
 # Safety and private reports
 
-The current 0.9 candidate is the only maintained line. During private testing,
-report suspected integrity failures directly to the maintainer through the
-private channel used to obtain access. Do not assume a GitHub issue is a
-private report, even in a private repository.
-Do not open a public issue containing sensitive paths, logs or reproducing data.
-Share the revision, redacted `doctor` output and a disposable reproducer.
+The current 0.9 candidate is the only maintained line.
+If you suspect an integrity failure, contact the maintainer privately.
+If you need a private channel, open an issue asking for one without
+including details of the problem. GitHub issues are public.
+In private, share the revision, redacted `doctor` output and a disposable reproducer.
 Never include tokens, full launchd environments, Nix configuration or key files.
 
 ## Boundaries
