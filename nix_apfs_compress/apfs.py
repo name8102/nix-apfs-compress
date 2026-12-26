@@ -58,9 +58,13 @@ def directory_busy(path, work):
     """Limit lsof to this tree. macOS lsof can return 1 even with matches."""
     if not path.is_dir() or path.is_symlink():
         return False
+    return directories_busy([path], work)
+
+
+def directories_busy(paths, work):
     try:
         result = subprocess.run(
-            ["/usr/sbin/lsof", "-nP", "-Ft", "+D", path],
+            ["/usr/sbin/lsof", "-nP", "-Ft", *(arg for p in paths for arg in ("+D", p))],
             env=clean_env(work),
             capture_output=True,
             timeout=30,
@@ -146,6 +150,8 @@ def scan(path: Path, *, source=False, min_file=4096, system=False):
     while pending:
         p = pending.pop()
         s = p.lstat()
+        if source and s.st_flags & COMPRESSED:
+            raise Skip("already or partially compressed")
         if system:
             from .permissions import validate_member
 
@@ -207,12 +213,3 @@ def require_space(work, tree):
 def verify_hash(p, expected, work, lease=None):
     if nar(p, work, lease) != expected:
         raise Invalid(f"NAR mismatch: {p.name}")
-
-
-def prepare_copy(source, dest, work, tree, expected, lease=None, *, system=False):
-    require_space(work, tree)
-    verify_hash(source, expected, work, lease)
-    ditto(source, dest, work, lease)
-    after = restore_metadata(tree, dest, system=system)
-    verify_hash(dest, expected, work, lease)
-    return after

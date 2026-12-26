@@ -137,8 +137,12 @@ def preview(names, policy):
 
 
 def batch(w, full, limit, watching=False):
+    return report(w.cycle(full=full, limit=limit, watch=watching))
+
+
+def report(events):
     errors = deferred = 0
-    for result in w.cycle(full=full, limit=limit, watch=watching):
+    for result in events:
         emit(**result)
         errors += result.get("status") == "error"
         deferred += result.get("status") == "deferred"
@@ -187,11 +191,11 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.command == "backfill":
-            from .backfill import POLICY, SystemStore
+            from .backfill import POLICY, SystemStore, parallel_pass
 
             with worker(SystemStore(), POLICY) as w:
                 w.state.configure(w.store, False, vars(POLICY))
-                status = batch(w, True, args.limit)
+                status = report(parallel_pass(w, args.limit))
                 emit(summary=w.state.summary())
                 return status
         if args.command == "plan":

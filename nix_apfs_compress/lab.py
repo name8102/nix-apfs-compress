@@ -6,7 +6,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from nix_apfs_compress.apfs import DEFAULT_BIN, clean_env
+from nix_apfs_compress.apfs import DEFAULT_BIN, clean_env, remove_private
 from nix_apfs_compress.store import Store
 
 
@@ -56,4 +56,9 @@ class Lab:
 @contextmanager
 def lab(cls=Lab):
     with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="nix-apfs-compress-") as tmp:
-        yield cls(tmp)
+        sandbox = cls(tmp)
+        try:
+            yield sandbox
+        finally:
+            # CLT Python's TemporaryDirectory cannot remove read-only store trees.
+            remove_private(sandbox.root)

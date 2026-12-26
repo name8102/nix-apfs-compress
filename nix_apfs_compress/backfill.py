@@ -3,10 +3,15 @@
 import os
 import subprocess
 import sys
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from queue import SimpleQueue
+from threading import Event, Lock
 
-from .engine import Policy
+from . import apfs
+from .engine import Policy, Worker
 from .permissions import check_nix, check_work
+from .state import state_file
 from .store import Invalid, Store
 
 POLICY = Policy(min_file=16384, min_percent=10)
@@ -39,3 +44,104 @@ class SystemStore(Store):
         if predicate == "1":
             return super().query("narSize >= ?", (POLICY.min_file,))
         return super().query(predicate, args)
+
+
+# Slot numbers are durable: recover all journals before redistributing pending jobs.
+SLOTS = 6
+
+
+class Group:
+    """Requests arriving during a tool invocation share the next invocation."""
+
+    def __init__(self, run):
+        self.run = run
+        self.pending = []
+        self.guard = Lock()
+        self.running = Lock()
+
+    def __call__(self, path):
+        result = Future()
+        with self.guard:
+            self.pending.append((path, result))
+        with self.running:
+            if not result.done():
+                with self.guard:
+                    batch, self.pending = self.pending, []
+                try:
+                    values = self.run([p for p, _ in batch])
+                    if len(values) != len(batch):
+                        raise Invalid("Incomplete batch response")
+                except Exception as e:
+                    for _, f in batch:
+                        f.set_exception(e)
+                else:
+                    for i, (_, f) in enumerate(batch):
+                        f.set_result(values[i])
+        return result.result()
+
+
+def parallel_pass(main, limit=None):
+    work = main.work
+
+    def occupied(paths):
+        if not apfs.directories_busy(paths, work):
+            return [False] * len(paths)
+        if len(paths) == 1:
+            return [True]
+        return [apfs.directory_busy(p, work) for p in paths]
+
+    def hashes(paths):
+        data = apfs.run_tool(
+            [apfs.DEFAULT_BIN / "nix-hash", "--type", "sha256", *paths], work, main.lease
+        )
+        return ["sha256:" + h for h in data.decode("ascii").splitlines()]
+
+    busy, digest = Group(occupied), Group(hashes)
+
+    def check(path, _work):
+        return path.is_dir() and not path.is_symlink() and busy(path)
+
+    def verify(path, expected, _work, _lease):
+        if digest(path) != expected:
+            raise Invalid(f"NAR mismatch: {path.name}")
+
+    for w in [main] + [
+        Worker(main.store, main.state, main.lease, main.policy, slot=i) for i in range(SLOTS)
+    ]:
+        action = w.recover()
+        if action != "idle":
+            yield {"recovered": action}
+        w.reap()
+    main.state.discover(main.store, full=True)
+    jobs = iter(main.state.pending(limit=limit))
+    stop = Event()
+    events = SimpleQueue()
+
+    def run(slot):
+        try:
+            with state_file(work) as state:
+                w = Worker(main.store, state, main.lease, main.policy, slot=slot)
+                w.busy, w.verify = check, verify
+                while not stop.is_set():
+                    item = next(jobs, None)
+                    if item is None:
+                        break
+                    event = w.process(item)
+                    if event["status"] in ("error", "deferred"):
+                        state.retry(item)
+                    events.put(event)
+        except BaseException:
+            stop.set()
+            raise
+        finally:
+            events.put(None)
+
+    with ThreadPoolExecutor(max_workers=SLOTS) as pool:
+        tasks = [pool.submit(run, slot) for slot in range(SLOTS)]
+        try:
+            for _ in tasks:
+                yield from iter(events.get, None)
+            for task in tasks:
+                task.result()
+        finally:
+            stop.set()

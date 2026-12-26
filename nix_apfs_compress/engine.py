@@ -39,13 +39,20 @@ def matches(path, expected):
 
 
 class Worker:
-    def __init__(self, store, state, lease, policy=DEFAULT_POLICY, hook=None):
+    def __init__(self, store, state, lease, policy=DEFAULT_POLICY, hook=None, *, slot=None):
         self.store = store
         self.state = state
         self.lease = lease
         self.policy = policy
         self.hook = hook
         self.work = store.work
+        self.txn_key = "txn"
+        if slot is not None:
+            self.work = self.work / f"slot-{slot}"
+            self.work.mkdir(mode=0o700, exist_ok=True)
+            self.txn_key = f"txn-{slot}"
+        self.busy = apfs.directory_busy
+        self.verify = apfs.verify_hash
         self.snapshot = self.work / "snapshot"
         self.candidate = self.work / "candidate"
         self.retired = self.work / "retired"
@@ -63,7 +70,7 @@ class Worker:
 
     def mark(self, phase, txn):
         txn["phase"] = phase
-        self.state.put("txn", txn)
+        self.state.put(self.txn_key, txn)
         self.checkpoint(phase)
 
     def checkpoint(self, name):
@@ -82,14 +89,14 @@ class Worker:
     def cleanup(self):
         for p in (self.snapshot, self.candidate):
             apfs.remove_private(p)
-        if apfs.directory_busy(self.retired, self.work):
+        if self.busy(self.retired, self.work):
             apfs.move_new(self.retired, self.work / ("held-" + uuid.uuid4().hex))
         else:
             apfs.remove_private(self.retired)
-        self.state.put("txn", None)
+        self.state.put(self.txn_key, None)
 
     def recover(self):
-        txn = self.state.get("txn")
+        txn = self.state.get(self.txn_key)
         if not txn:
             return "idle"
         item_data = txn["item"]
@@ -147,9 +154,7 @@ class Worker:
         )
         if not source.eligible:
             raise apfs.Skip("already compressed or too small")
-        if source.compressed:
-            raise apfs.Skip("partially compressed")
-        if apfs.directory_busy(src, self.work):
+        if self.busy(src, self.work):
             raise Busy("open directory in package")
         txn = {"item": asdict(item), "old": stamp[:3], "token": uuid.uuid4().hex}
         stage = self.store.dir / (".lix-apfs-" + txn["token"])
@@ -158,19 +163,15 @@ class Worker:
             self.ensure_current(item, stamp)
             apfs.clone(src, self.snapshot)
         self.checkpoint("cloned")
-        after = apfs.prepare_copy(
-            self.snapshot,
-            self.candidate,
-            self.work,
-            source,
-            item.hash,
-            self.lease,
-            system=self.store.system,
-        )
+        apfs.require_space(self.work, source)
+        apfs.ditto(self.snapshot, self.candidate, self.work, self.lease)
+        after = apfs.restore_metadata(source, self.candidate, system=self.store.system)
         if not after.compressed or not worth(
             source.allocated, after.allocated, self.policy.min_percent
         ):
             raise apfs.Skip("insufficient savings")
+        # The registered NAR is authoritative. Only read back a publishable copy.
+        self.verify(self.candidate, item.hash, self.work, self.lease)
         txn["new"] = identity(self.candidate)
         self.mark("ready", txn)
         with self.locked(item):
