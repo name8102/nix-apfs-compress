@@ -8,8 +8,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from nix_apfs_compress import apfs
+from nix_apfs_compress import apfs, cli
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.geteuid() != 0, "unprivileged APFS")
@@ -170,6 +171,26 @@ class Compact(unittest.TestCase):
                 bool(path.stat().st_flags & stat.UF_COMPRESSED), name in candidates
             )
             self.assertEqual(path.read_bytes(), b"data" * 8192)
+
+    def test_cargo_default_cools_both_artifact_types_for_one_week(self):
+        self.put("CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n")
+        for name in (
+            "debug/deps/libdemo-0123456789abcdef.rlib",
+            "debug/incremental/x/s-y/unit.o",
+        ):
+            (self.tree / name).parent.mkdir(parents=True, exist_ok=True)
+            self.put(name, b"A" * 16384, 0o644)
+        now = time.time()
+        for age, options, expected in [(6, [], 0), (8, [], 2), (8, ["--min-days", "14"], 0)]:
+            args = cli.parser().parse_args(
+                ["compact", str(self.tree), "--profile", "cargo", *options]
+            )
+            with (
+                patch.object(cli.time, "time", return_value=now + age * 86400),
+                patch.object(cli, "emit") as emit,
+            ):
+                cli.compact(args)
+            self.assertEqual(emit.call_args.kwargs["profitable"], expected)
 
     def test_index_reuse_and_invalidation(self):
         yes = self.put("good", b"A" * 65536)

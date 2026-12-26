@@ -84,7 +84,7 @@ def parser():
     )
     compact.add_argument("directory", type=Path)
     compact.add_argument(
-        "--min-days", type=int, help="minimum age (default 30; cargo: 7, incremental: 14)"
+        "--min-days", type=int, help="minimum age in days (default 30; cargo: 7)"
     )
     compact.add_argument(
         "--profile",
@@ -189,7 +189,6 @@ def compact(args):
         str(policy.min_percent),
         "unlock" if args.unlock_parents else "keep",
         args.profile or "generic",
-        str(now - 86400 * (14 if args.min_days is None else days)),
         compact_index(root) if args.indexed else "",
     ]
     result = json.loads(apfs.run_tool(command, Path("/private/tmp")))

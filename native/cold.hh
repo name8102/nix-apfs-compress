@@ -226,7 +226,6 @@ struct Job {
     Index &index;
     Workspace &workspace;
     bool rootWritable;
-    time_t incrementalCutoff;
     uint64_t hits=0, reusedBytes=0, cooling=0;
     uint64_t files=0, tested=0, passed=0, saved=0, checkedBytes=0, shared=0, protectedFiles=0, busy=0, locked=0;
 
@@ -268,8 +267,7 @@ struct Job {
         if (st.st_uid != ::geteuid() || st.st_flags || (st.st_mode & 07000)
             || (!cache && (st.st_mode & 0222))
             || !Writer::accepts(st.st_size) || st.st_blocks * 512 < st.st_size) return;
-        const auto age = tree == Tree::session ? incrementalCutoff : cutoff;
-        if (st.st_mtime > age || (tree != Tree::generic && st.st_ctime > age)) {
+        if (st.st_mtime > cutoff || (tree != Tree::generic && st.st_ctime > cutoff)) {
             ++cooling;
             return;
         }
@@ -458,13 +456,14 @@ inline int run(char **argv)
         throw std::runtime_error("expected an owned, non-shared directory on 4 KiB APFS outside /nix");
     const bool cargo = std::string_view(argv[9]) == "cargo";
     if (cargo && !cargoMarker(root.fd)) throw std::runtime_error("expected Cargo target with CACHEDIR.TAG");
-    Index index(argv[11]);
+    Index index(argv[10]);
     Workspace workspace(root.fd);
     const std::string_view mode(argv[3]);
     if (mode != "apply" && mode != "probe" && mode != "estimate")
         throw std::runtime_error("unexpected compact mode");
     Job job{mode == "apply", mode == "probe", std::string_view(argv[4]) == "cache",
-        std::string_view(argv[8]) == "unlock", root.fd, std::stoll(argv[5]), std::stoull(argv[6]), std::stoull(argv[7]), st.st_dev, index, workspace, bool(st.st_mode & S_IWUSR), std::stoll(argv[10])};
+        std::string_view(argv[8]) == "unlock", root.fd, std::stoll(argv[5]), std::stoull(argv[6]), std::stoull(argv[7]),
+        st.st_dev, index, workspace, bool(st.st_mode & S_IWUSR)};
     if ((job.apply || job.probe) && job.unlock && !(st.st_mode & S_IWUSR))
         throw std::runtime_error("select a writable staging root for protected children");
     if (job.percent > 100) throw std::runtime_error("bad minimum saving");

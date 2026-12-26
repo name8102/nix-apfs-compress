@@ -88,7 +88,7 @@ struct Backfill {
 
 int main(int argc, char **argv)
 try {
-    if (argc == 12 && std::string_view(argv[1]) == "compact") return cold::run(argv);
+    if (argc == 11 && std::string_view(argv[1]) == "compact") return cold::run(argv);
     if (argc != 4) throw std::runtime_error("expected worker directory, minimum size and percent");
     File work(argv[1], O_RDONLY | O_DIRECTORY);
     struct stat st{};

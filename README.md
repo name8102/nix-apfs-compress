@@ -47,7 +47,7 @@ nix-apfs-compress compact --cache ~/.cache/uv/archive-v0
 
 ### Cargo 构建产物与增量估算
 
-`nix-apfs-compress compact --profile cargo ./target` 只估算标记目录内识别出的 Rust 库和增量文件，默认分别静置 7 和 14 天。停止构建后显式加 `--apply` 才替换。重复估算可加 `--indexed`：允许写入用户缓存中的 SQLite 索引。需要核对可替换性时另加 `--probe-metadata`。没有后台任务，也不自动去重可写文件。见 [Cargo 策略、性能对照和克隆实验](docs/cargo.md)。
+`nix-apfs-compress compact --profile cargo ./target` 只估算标记目录内识别出的 Rust 库和增量文件，两者默认都需静置 7 天。停止构建后显式加 `--apply` 才替换。重复估算可加 `--indexed`：允许写入用户缓存中的 SQLite 索引。需要核对可替换性时另加 `--probe-metadata`。没有后台任务，也不自动去重可写文件。见 [Cargo 策略、性能对照和克隆实验](docs/cargo.md)。
 
 ## 单独补压系统 Store
 
