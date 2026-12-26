@@ -1,4 +1,4 @@
-# Import benchmarks
+# Compression benchmarks
 
 ## RC4 results
 
@@ -26,6 +26,26 @@ To reproduce, run `nix develop -c sh native/validate35.sh --bench` at
 [RC4](https://github.com/name8102/nix-apfs-compress/commit/fff063ad274fbccb8ba316cb744b1e4bebe6b0ee)
 on an idle machine. Test host: Apple M4 Pro, macOS 27.0.1, 4 KiB APFS,
 Nix 2.35.6+1.
+
+## Development caches
+
+The [cache results](../README.md#development-caches) come from earlier
+`compact --apply` runs on the same Mac, separate from the RC4 Store benchmark.
+We kept the caches in place and compressed eligible files in several passes:
+
+- Three [Cargo build trees](cargo.md#收益与生命周期), first with separate age
+  thresholds for libraries and incremental files, then with a seven-day
+  threshold for both. The Cargo row includes the first 437 replacements,
+  another 8,265 after the metadata fix and 2,603 in the seven-day pass.
+- Rustup, Go modules, Cargo registry sources and uv files at least 30 days
+  old. The Go run used `--unlock-parents` for read-only module directories.
+
+The logs record 42,230,394,880 bytes tested and 24,797,483,008 bytes saved.
+For each row and the total, reduction is **sum(saved_bytes) / sum(tested_bytes)**,
+calculated before rounding. These counters use APFS allocation at the time of
+each pass. Files that were encoded but not replaced contribute their original
+allocation and zero savings. Files skipped before encoding don't count.
+After = tested − saved, not a later rescan or a change in volume free space.
 
 ## RC1 measurements
 

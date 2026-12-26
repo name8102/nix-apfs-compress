@@ -61,7 +61,27 @@ sudo /run/current-system/sw/bin/nix-apfs-compress backfill --optimise
 
 ## 开发缓存也能压缩
 
-运行 `nix-apfs-compress compact --profile development`，估算 Cargo、Go、uv 等长期未修改的缓存能节省多少空间。停止相关程序后，再加上 `--apply` 才会替换文件。详见[缓存选择与操作说明](docs/usage.zh-CN.md#store-之外的长期文件)。
+这台 Mac 上的开发缓存和编译产物压缩后少占了 **23.09 GiB（58.7%）**。其中 18.59 GiB 来自 Rust 项目的 `target` 目录，原有的依赖和增量编译缓存都能保留。
+
+| 参与压缩的文件 | 压缩前（GiB） | 压缩后（GiB） | 节省（GiB） | 节省比例 |
+| --- | ---: | ---: | ---: | ---: |
+| Rust 编译产物及增量缓存 | 32.44 | 13.85 | 18.59 | 57.3% |
+| Rustup 工具链 | 3.04 | 1.08 | 1.96 | 64.5% |
+| Go 模块缓存 | 1.77 | 0.65 | 1.11 | 63.1% |
+| Cargo 依赖源码 | 1.26 | 0.36 | 0.90 | 71.1% |
+| uv 缓存及 Python 环境 | 0.82 | 0.29 | 0.53 | 64.9% |
+| **合计** | **39.33** | **16.24** | **23.09** | **58.7%** |
+
+数据来自[实际补压记录](docs/benchmarks.md#development-caches)。节省比例按参与试压的文件原先占用的空间计算，不是整个目录的缩减比例。
+
+第一条命令估算常用开发缓存的收益，第二条单独估算一个 Rust 项目的编译产物：
+
+```sh
+nix-apfs-compress compact --profile development
+nix-apfs-compress compact --profile cargo ./target
+```
+
+停止相关程序后，加上 `--apply` 才会替换文件。详见[缓存选择与操作说明](docs/usage.zh-CN.md#store-之外的长期文件)和 [Cargo 编译耗时对比](docs/cargo.md#实际构建)。
 
 [升级和回退](docs/usage.zh-CN.md#升级和回退) · [安全与恢复](SECURITY.md) · [参与开发](CONTRIBUTING.md) · [MIT 与 Nix 上游许可](NOTICE.md)
 

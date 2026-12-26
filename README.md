@@ -59,9 +59,29 @@ sudo /run/current-system/sw/bin/nix-apfs-compress backfill --optimise
 
 For a small first batch, replace `--optimise` with `--limit 20`. To deduplicate future imports too, set `services.nix-apfs-compress.autoOptimise = true;` and switch again. See [existing hard links and recovery](docs/usage.md#existing-stores).
 
-## Beyond the Store
+## Development caches
 
-Run `nix-apfs-compress compact --profile development` to estimate savings in cold development caches such as Cargo, Go and uv. Stop writers before adding `--apply` to replace files. [Cache selection and safe use](docs/usage.md#cold-files-outside-nix)
+On one Mac, compressing older development files saved **23.09 GiB (58.7%)** without clearing the caches. Rust build artifacts accounted for 18.59 GiB of that.
+
+| Files tested | Before (GiB) | After (GiB) | Saved (GiB) | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Rust build artifacts (`target`) | 32.44 | 13.85 | 18.59 | 57.3% |
+| Rustup toolchains | 3.04 | 1.08 | 1.96 | 64.5% |
+| Go modules | 1.77 | 0.65 | 1.11 | 63.1% |
+| Cargo registry sources | 1.26 | 0.36 | 0.90 | 71.1% |
+| uv cache and Python installs | 0.82 | 0.29 | 0.53 | 64.9% |
+| **Total** | **39.33** | **16.24** | **23.09** | **58.7%** |
+
+These are [actual compression runs](docs/benchmarks.md#development-caches). Percentages use the space allocated to files tested, not entire directories.
+
+Estimate savings for known caches or a specific Cargo project:
+
+```sh
+nix-apfs-compress compact --profile development
+nix-apfs-compress compact --profile cargo ./target
+```
+
+Stop writers before adding `--apply` to replace files. [Cache selection and safe use](docs/usage.md#cold-files-outside-nix) · [Cargo build timings](docs/cargo.md#实际构建)
 
 [Upgrade and rollback](docs/release.md#upgrade-and-recovery) · [Safety](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT and Nix licensing](NOTICE.md)
 
