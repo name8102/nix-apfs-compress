@@ -37,6 +37,56 @@ def kill_partial(cmd, d, env):
         proc.communicate(timeout=10)
 
 
+def addresses(pkg, work):
+    source = work / "source"
+    env = initialize(source, "")
+    paths = []
+    # Different hash algorithms; executable mode and non-aligned payloads
+    # require the right NAR framing even when the CA hashes only file data.
+    for i, flags in enumerate((["--add"], ["--add-fixed", "sha512"])):
+        fixture = work / f"address-{i}"
+        fixture.write_bytes((b"ABCDEF" + bytes([i])) * 30001)
+        fixture.chmod(0o755)
+        path = run([STOCK / "bin/nix-store", *flags, fixture], env).stdout.decode().strip()
+        paths.append(Path(path))
+    cache, public, records = make_cache(work, paths, source=source)
+    good = work / "good"
+    env = initialize(good, public)
+    env.update(NIX_APFS_NAR="1", NIX_APFS_NAR_TIMING="1")
+    cmd = [pkg / "bin/nix", "copy", "--from", cache]
+    result = run([*cmd, *paths], env)
+    for mode in (b"flat", b"recursive"):
+        assert result.stderr.count(b"APFS_TIMING mode=" + mode + b" ") == 1, result.stderr
+    assert registered(good) == records
+    for path in paths:
+        assert (good / path.relative_to("/")).stat().st_flags & stat.UF_COMPRESSED
+        run([STOCK / "bin/nix-store", "--verify-path", path], env)
+
+    # Swap payloads AND their NAR hashes. NAR input and readback agree;
+    # only the original content addresses can catch the mismatch.
+    infos = list((work / "cache").glob("*.narinfo"))
+    assert len(infos) == 2
+    texts = [info.read_text() for info in infos]
+    fields = ("URL:", "FileHash:", "NarHash:", "FileSize:", "NarSize:")
+    for info, text, other in zip(infos, texts, reversed(texts), strict=True):
+        updates = {line.partition(":")[0]: line for line in other.splitlines()}
+        info.write_text(
+            "".join(
+                (updates[line.partition(":")[0]] if line.startswith(fields) else line) + "\n"
+                for line in text.splitlines()
+                if not line.startswith("Sig:")
+            )
+        )
+    bad = work / "bad"
+    env = initialize(bad, public)
+    env["NIX_APFS_NAR"] = "1"
+    for path in paths:
+        result = run([*cmd, path], env, expect=False)
+        assert result.returncode and b"ca hash mismatch" in result.stderr, result.stderr
+        assert not (bad / path.relative_to("/")).exists() and not registered(bad)
+    print("flat and recursive readback shared; wrong CA rejected independently", flush=True)
+
+
 def reliability(pkg, work):
     source = work / "source"
     source_env = initialize(source, "")
@@ -233,10 +283,10 @@ def trust(pkg, d):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("binary", type=Path)
-    ap.add_argument("--only", choices=("trust", "reliability"))
+    ap.add_argument("--only", choices=("trust", "reliability", "addresses"))
     args = ap.parse_args()
     assert os.geteuid() != 0 and __debug__
-    for fn in [trust, reliability]:
+    for fn in [trust, reliability, addresses]:
         if args.only and args.only != fn.__name__:
             continue
         with tempfile.TemporaryDirectory(dir="/private/tmp") as d:

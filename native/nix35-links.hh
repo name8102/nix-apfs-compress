@@ -42,6 +42,21 @@ struct LinkIndex {
     }
 };
 
+// The flat CA sink sees only payload; the NAR and optimiser also hash
+// the actual executable bit, length, padding and framing.
+inline void regularStart(Sink & sink, bool executable, uint64_t size)
+{
+    sink << narVersionMagic1 << "(" << "type" << "regular";
+    if (executable) sink << "executable" << "";
+    sink << "contents" << size;
+}
+
+inline void regularEnd(Sink & sink, uint64_t size)
+{
+    writePadding(size, sink);
+    sink << ")";
+}
+
 struct FileKey {
     std::optional<HashSink> sink;
     std::optional<Hash> hash;
@@ -53,9 +68,7 @@ struct FileKey {
         if (!current() || !current()->links) return;
         size = length;
         sink.emplace(HashAlgorithm::SHA256);
-        *sink << narVersionMagic1 << "(" << "type" << "regular";
-        if (executable) *sink << "executable" << "";
-        *sink << "contents" << length;
+        regularStart(*sink, executable, length);
     }
     void operator()(std::string_view data)
     {
@@ -64,8 +77,7 @@ struct FileKey {
     void finish()
     {
         if (!sink) return;
-        writePadding(size, *sink);
-        *sink << ")";
+        regularEnd(*sink, size);
         hash = sink->finish().hash;
     }
     void remember(const struct stat & st)

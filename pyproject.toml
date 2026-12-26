@@ -1,6 +1,6 @@
 [project]
 name = "nix-apfs-compress"
-version = "0.9.0rc2"
+version = "0.9.0rc3"
 description = "Streaming and verified APFS compression for the Nix store on macOS"
 requires-python = ">=3.11"
 dependencies = []

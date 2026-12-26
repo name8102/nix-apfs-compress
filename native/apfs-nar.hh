@@ -2,6 +2,8 @@
 #ifdef __APPLE__
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <ctime>
 #include <cerrno>
 #include <compression.h>
 #include <zlib.h>
@@ -40,6 +42,16 @@ struct Session {
     std::set<std::pair<dev_t, ino_t>> written;
     uint64_t logical = 0, payload = 0, index = 0, blocks = 0;
     BatchPool pool;
+    const bool timing = std::getenv("NIX_APFS_NAR_TIMING") != nullptr;
+    uint64_t restoreNs = 0, encodeNs = 0, joinNs = 0;
+    std::atomic<uint64_t> codecCpuNs{0};
+
+    static uint64_t threadCpu() noexcept
+    {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+    }
     bool encoding = true;
 
     Session() : previous(current())
@@ -111,18 +123,22 @@ class Writer {
     static void encode(void *context, size_t i) noexcept
     {
         auto &w = *static_cast<Writer *>(context);
+        const auto start = w.session.timing ? Session::threadCpu() : 0;
         w.lengths[i] = compression_encode_buffer(
             w.output.get() + i * chunk * 2, chunk * 2,
             w.input.get() + i * chunk, std::min<uint64_t>(chunk, w.size - w.batchStart - i * chunk),
             w.scratch.get() + i * w.scratchBytes, COMPRESSION_LZFSE);
+        if (w.session.timing)
+            w.session.codecCpuNs.fetch_add(Session::threadCpu() - start, std::memory_order_relaxed);
     }
 
     bool emit(bool encoded = false)
     {
         const size_t count = (used + chunk - 1) / chunk;
         if (!encoded) {
+            WallTimer timer(session.timing ? &session.encodeNs : nullptr);
             if (count == 1) encode(this, 0);
-            else session.pool.apply(count, this, encode);
+            else session.pool.apply(count, this, encode, session.timing ? &session.joinNs : nullptr);
             scheduled = 0;
         }
 
@@ -219,6 +235,7 @@ public:
                 // Large, non-bufferable NARs cannot link early. Encode full
                 // slots while the client decompresses the rest of this batch.
                 scheduled = used / chunk;
+                WallTimer timer(session.timing ? &session.encodeNs : nullptr);
                 session.pool.submit(scheduled, this, encode);
             }
         }
@@ -239,11 +256,16 @@ public:
         auto *payload = output.get() + sizeof(Header);
         if (tiny) {
             uLongf bytes = 128 - sizeof(Header);
+            WallTimer timer(session.timing ? &session.encodeNs : nullptr);
+            const auto start = session.timing ? Session::threadCpu() : 0;
             const int rc = ::compress2(payload, &bytes, input.get(), used, 6);
+            if (session.timing)
+                session.codecCpuNs.fetch_add(Session::threadCpu() - start, std::memory_order_relaxed);
             if (rc == Z_BUF_ERROR) return plain(writePlain);
             if (rc != Z_OK) throw std::runtime_error("APFS inline zlib encoding failed");
             n = bytes;
         } else if (small) {
+            WallTimer timer(session.timing ? &session.encodeNs : nullptr);
             // A single LZFSE stream works in both type 11 and type 12.
             // Encode once at full capacity, then choose the container.
             encode(this, 0);

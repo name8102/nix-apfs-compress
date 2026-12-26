@@ -5,6 +5,7 @@
 #include "nix/store/pathlocks.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/archive.hh"
+#include "nix/util/source-path.hh"
 #include <stdio.h>
 #include "nix/util/hash.hh"
 
@@ -80,6 +81,7 @@ inline void restore(const std::filesystem::path & path, Source & source, bool sy
     RestoreSink sink{sync};
     sink.dstPath = path;
     Tree tree(sink);
+    WallTimer timer(current()->timing ? &current()->restoreNs : nullptr);
     parseDump(tree, source);
     current()->encoding = false;
 }
@@ -121,17 +123,57 @@ inline bool swapRepair(const std::filesystem::path & stage, const std::filesyste
     return true;
 }
 
-inline void verify(const std::filesystem::path & path, const Hash & expected, uint64_t size)
+// A false return leaves the caller responsible for its normal CA pass.
+// Never feed the original network bytes to either readback sink.
+inline bool verify(const std::filesystem::path & path, const Hash & expected, uint64_t size,
+    Sink * ca = nullptr, bool flat = false)
 {
     auto * session = current();
-    if (!session || (session->written.empty() && !(session->links && !session->links->files.empty()))) return;
-    HashSink hash{expected.algo};
-    dumpPath(path, hash);
-    auto result = hash.finish();
-    if (result.hash != expected || result.numBytesDigested != size)
-        throw Error("APFS readback did not match expected NAR for %s", PathFmt(path));
+    if (!session || (session->written.empty() && !(session->links && !session->links->files.empty()))) return false;
+    uint64_t verifyNs = 0, hashNs = 0;
+    {
+        WallTimer timer(session->timing ? &verifyNs : nullptr);
+        HashSink hash{expected.algo};
+        auto read = [&](Sink & nar, Sink * address) {
+            if (!address) return dumpPath(path, nar);
+            TeeSink both{nar, *address};
+            if (!flat) return dumpPath(path, both);
+
+            SourcePath file = makeFSSourceAccessor(path);
+            auto st = file.lstat();
+            if (st.type != SourceAccessor::tRegular)
+                throw Error("expected a regular file for flat APFS readback");
+            uint64_t length = 0;
+            file.readFile(both, [&](uint64_t n) {
+                length = n;
+                regularStart(nar, st.isExecutable, n);
+            });
+            regularEnd(nar, length);
+        };
+        if (session->timing) {
+            LambdaSink timedNar([&](std::string_view bytes) {
+                WallTimer update(&hashNs);
+                hash(bytes);
+            });
+            LambdaSink timedCA([&](std::string_view bytes) {
+                WallTimer update(&hashNs);
+                (*ca)(bytes);
+            });
+            read(timedNar, ca ? &timedCA : nullptr);
+        } else read(hash, ca);
+        auto result = hash.finish();
+        if (result.hash != expected || result.numBytesDigested != size)
+            throw Error("APFS readback did not match expected NAR for %s", PathFmt(path));
+    }
+    if (session->timing)
+        std::fprintf(stderr, "APFS_TIMING mode=%s bytes=%llu restore=%llu encode=%llu join=%llu cpu=%llu verify=%llu hash=%llu\n",
+            ca ? (flat ? "flat" : "recursive") : "nar", (unsigned long long) size,
+            (unsigned long long) session->restoreNs, (unsigned long long) session->encodeNs,
+            (unsigned long long) session->joinNs, (unsigned long long) session->codecCpuNs.load(),
+            (unsigned long long) verifyNs, (unsigned long long) hashNs);
     if (session->links) session->links->verified = true;
     session->report();
+    return true;
 }
 
 }

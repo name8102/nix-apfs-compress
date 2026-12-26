@@ -1,4 +1,6 @@
 #pragma once
+#include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <mutex>
 #include <system_error>
@@ -6,6 +8,22 @@
 #include <vector>
 
 namespace nix::apfsNar {
+
+class WallTimer
+{
+    using Clock = std::chrono::steady_clock;
+    uint64_t * total;
+    Clock::time_point start;
+public:
+    explicit WallTimer(uint64_t * dst) : total(dst)
+    {
+        if (total) start = Clock::now();
+    }
+    ~WallTimer()
+    {
+        if (total) *total += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    }
+};
 
 // Each importing connection runs in a forked Darwin worker where libdispatch
 // cannot safely be used. Start helpers only inside this operation; never keep
@@ -89,10 +107,11 @@ public:
         encode = nullptr;
     }
 
-    void apply(size_t count, void * context, Encode fn)
+    void apply(size_t count, void * context, Encode fn, uint64_t * joinNs = nullptr)
     {
         submit(count - 1, context, fn);
         fn(context, count - 1);
+        WallTimer timer(joinNs);
         wait();
     }
 };

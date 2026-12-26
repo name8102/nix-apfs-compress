@@ -1,11 +1,13 @@
 --- /dev/null
 +++ b/src/libstore/apfs-nar.hh
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,340 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "nix/util/error.hh"
 +#include <algorithm>
 +#include <array>
++#include <atomic>
++#include <ctime>
 +#include <cerrno>
 +#include <compression.h>
 +#include <zlib.h>
@@ -44,6 +46,16 @@
 +    std::set<std::pair<dev_t, ino_t>> written;
 +    uint64_t logical = 0, payload = 0, index = 0, blocks = 0;
 +    BatchPool pool;
++    const bool timing = std::getenv("NIX_APFS_NAR_TIMING") != nullptr;
++    uint64_t restoreNs = 0, encodeNs = 0, joinNs = 0;
++    std::atomic<uint64_t> codecCpuNs{0};
++
++    static uint64_t threadCpu() noexcept
++    {
++        struct timespec ts{};
++        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++        return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
++    }
 +    bool encoding = true;
 +
 +    Session() : previous(current())
@@ -115,18 +127,22 @@
 +    static void encode(void *context, size_t i) noexcept
 +    {
 +        auto &w = *static_cast<Writer *>(context);
++        const auto start = w.session.timing ? Session::threadCpu() : 0;
 +        w.lengths[i] = compression_encode_buffer(
 +            w.output.get() + i * chunk * 2, chunk * 2,
 +            w.input.get() + i * chunk, std::min<uint64_t>(chunk, w.size - w.batchStart - i * chunk),
 +            w.scratch.get() + i * w.scratchBytes, COMPRESSION_LZFSE);
++        if (w.session.timing)
++            w.session.codecCpuNs.fetch_add(Session::threadCpu() - start, std::memory_order_relaxed);
 +    }
 +
 +    bool emit(bool encoded = false)
 +    {
 +        const size_t count = (used + chunk - 1) / chunk;
 +        if (!encoded) {
++            WallTimer timer(session.timing ? &session.encodeNs : nullptr);
 +            if (count == 1) encode(this, 0);
-+            else session.pool.apply(count, this, encode);
++            else session.pool.apply(count, this, encode, session.timing ? &session.joinNs : nullptr);
 +            scheduled = 0;
 +        }
 +
@@ -223,6 +239,7 @@
 +                // Large, non-bufferable NARs cannot link early. Encode full
 +                // slots while the client decompresses the rest of this batch.
 +                scheduled = used / chunk;
++                WallTimer timer(session.timing ? &session.encodeNs : nullptr);
 +                session.pool.submit(scheduled, this, encode);
 +            }
 +        }
@@ -243,11 +260,16 @@
 +        auto *payload = output.get() + sizeof(Header);
 +        if (tiny) {
 +            uLongf bytes = 128 - sizeof(Header);
++            WallTimer timer(session.timing ? &session.encodeNs : nullptr);
++            const auto start = session.timing ? Session::threadCpu() : 0;
 +            const int rc = ::compress2(payload, &bytes, input.get(), used, 6);
++            if (session.timing)
++                session.codecCpuNs.fetch_add(Session::threadCpu() - start, std::memory_order_relaxed);
 +            if (rc == Z_BUF_ERROR) return plain(writePlain);
 +            if (rc != Z_OK) throw Error("APFS inline zlib encoding failed");
 +            n = bytes;
 +        } else if (small) {
++            WallTimer timer(session.timing ? &session.encodeNs : nullptr);
 +            // A single LZFSE stream works in both type 11 and type 12.
 +            // Encode once at full capacity, then choose the container.
 +            encode(this, 0);
@@ -321,7 +343,7 @@
 +#endif
 --- /dev/null
 +++ b/src/libstore/apfs-restore.hh
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,180 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "apfs-links.hh"
@@ -329,6 +351,7 @@
 +#include "nix/store/pathlocks.hh"
 +#include "nix/util/file-system.hh"
 +#include "nix/util/archive.hh"
++#include "nix/util/source-path.hh"
 +#include <stdio.h>
 +#include "nix/util/hash.hh"
 +
@@ -404,6 +427,7 @@
 +    RestoreSink sink{sync};
 +    sink.dstPath = path;
 +    Tree tree(sink);
++    WallTimer timer(current()->timing ? &current()->restoreNs : nullptr);
 +    parseDump(tree, source);
 +    current()->encoding = false;
 +}
@@ -445,17 +469,57 @@
 +    return true;
 +}
 +
-+inline void verify(const std::filesystem::path & path, const Hash & expected, uint64_t size)
++// A false return leaves the caller responsible for its normal CA pass.
++// Never feed the original network bytes to either readback sink.
++inline bool verify(const std::filesystem::path & path, const Hash & expected, uint64_t size,
++    Sink * ca = nullptr, bool flat = false)
 +{
 +    auto * session = current();
-+    if (!session || (session->written.empty() && !(session->links && !session->links->files.empty()))) return;
-+    HashSink hash{expected.algo};
-+    dumpPath(path, hash);
-+    auto result = hash.finish();
-+    if (result.hash != expected || result.numBytesDigested != size)
-+        throw Error("APFS readback did not match expected NAR for %s", PathFmt(path));
++    if (!session || (session->written.empty() && !(session->links && !session->links->files.empty()))) return false;
++    uint64_t verifyNs = 0, hashNs = 0;
++    {
++        WallTimer timer(session->timing ? &verifyNs : nullptr);
++        HashSink hash{expected.algo};
++        auto read = [&](Sink & nar, Sink * address) {
++            if (!address) return dumpPath(path, nar);
++            TeeSink both{nar, *address};
++            if (!flat) return dumpPath(path, both);
++
++            SourcePath file = makeFSSourceAccessor(path);
++            auto st = file.lstat();
++            if (st.type != SourceAccessor::tRegular)
++                throw Error("expected a regular file for flat APFS readback");
++            uint64_t length = 0;
++            file.readFile(both, [&](uint64_t n) {
++                length = n;
++                regularStart(nar, st.isExecutable, n);
++            });
++            regularEnd(nar, length);
++        };
++        if (session->timing) {
++            LambdaSink timedNar([&](std::string_view bytes) {
++                WallTimer update(&hashNs);
++                hash(bytes);
++            });
++            LambdaSink timedCA([&](std::string_view bytes) {
++                WallTimer update(&hashNs);
++                (*ca)(bytes);
++            });
++            read(timedNar, ca ? &timedCA : nullptr);
++        } else read(hash, ca);
++        auto result = hash.finish();
++        if (result.hash != expected || result.numBytesDigested != size)
++            throw Error("APFS readback did not match expected NAR for %s", PathFmt(path));
++    }
++    if (session->timing)
++        std::fprintf(stderr, "APFS_TIMING mode=%s bytes=%llu restore=%llu encode=%llu join=%llu cpu=%llu verify=%llu hash=%llu\n",
++            ca ? (flat ? "flat" : "recursive") : "nar", (unsigned long long) size,
++            (unsigned long long) session->restoreNs, (unsigned long long) session->encodeNs,
++            (unsigned long long) session->joinNs, (unsigned long long) session->codecCpuNs.load(),
++            (unsigned long long) verifyNs, (unsigned long long) hashNs);
 +    if (session->links) session->links->verified = true;
 +    session->report();
++    return true;
 +}
 +
 +}
@@ -586,8 +650,10 @@
 +#endif
 --- /dev/null
 +++ b/src/libstore/apfs-pool.hh
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,118 @@
 +#pragma once
++#include <chrono>
++#include <cstdint>
 +#include <condition_variable>
 +#include <mutex>
 +#include <system_error>
@@ -595,6 +661,22 @@
 +#include <vector>
 +
 +namespace nix::apfsNar {
++
++class WallTimer
++{
++    using Clock = std::chrono::steady_clock;
++    uint64_t * total;
++    Clock::time_point start;
++public:
++    explicit WallTimer(uint64_t * dst) : total(dst)
++    {
++        if (total) start = Clock::now();
++    }
++    ~WallTimer()
++    {
++        if (total) *total += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
++    }
++};
 +
 +// Each importing connection runs in a forked Darwin worker where libdispatch
 +// cannot safely be used. Start helpers only inside this operation; never keep
@@ -678,17 +760,18 @@
 +        encode = nullptr;
 +    }
 +
-+    void apply(size_t count, void * context, Encode fn)
++    void apply(size_t count, void * context, Encode fn, uint64_t * joinNs = nullptr)
 +    {
 +        submit(count - 1, context, fn);
 +        fn(context, count - 1);
++        WallTimer timer(joinNs);
 +        wait();
 +    }
 +};
 +}
 --- /dev/null
 +++ b/src/libstore/apfs-links.hh
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,144 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "apfs-nar.hh"
@@ -733,6 +816,21 @@
 +    }
 +};
 +
++// The flat CA sink sees only payload; the NAR and optimiser also hash
++// the actual executable bit, length, padding and framing.
++inline void regularStart(Sink & sink, bool executable, uint64_t size)
++{
++    sink << narVersionMagic1 << "(" << "type" << "regular";
++    if (executable) sink << "executable" << "";
++    sink << "contents" << size;
++}
++
++inline void regularEnd(Sink & sink, uint64_t size)
++{
++    writePadding(size, sink);
++    sink << ")";
++}
++
 +struct FileKey {
 +    std::optional<HashSink> sink;
 +    std::optional<Hash> hash;
@@ -744,9 +842,7 @@
 +        if (!current() || !current()->links) return;
 +        size = length;
 +        sink.emplace(HashAlgorithm::SHA256);
-+        *sink << narVersionMagic1 << "(" << "type" << "regular";
-+        if (executable) *sink << "executable" << "";
-+        *sink << "contents" << length;
++        regularStart(*sink, executable, length);
 +    }
 +    void operator()(std::string_view data)
 +    {
@@ -755,8 +851,7 @@
 +    void finish()
 +    {
 +        if (!sink) return;
-+        writePadding(size, *sink);
-+        *sink << ")";
++        regularEnd(*sink, size);
 +        hash = sink->finish().hash;
 +    }
 +    void remember(const struct stat & st)
@@ -915,17 +1010,33 @@
  
                  auto hashResult = hashSink.finish();
  
-@@ -1096,6 +1115,9 @@
+@@ -1096,6 +1115,12 @@
                          info.narSize,
                          hashResult.numBytesDigested);
  
 +#ifdef __APPLE__
-+                apfsNar::verify(tempPath, info.narHash, info.narSize);
++                // Git uses a distinct tree representation. Flat and recursive
++                // CA imports share their readback with the NAR verifier below.
++                if (!info.ca || info.ca->method.getFileIngestionMethod() == FileIngestionMethod::Git)
++                    apfsNar::verify(tempPath, info.narHash, info.narSize);
 +#endif
                  if (info.ca) {
                      auto & specified = *info.ca;
                      auto actualHash = ({
-@@ -1134,11 +1156,14 @@
+@@ -1109,7 +1134,11 @@
+                                 specified.hash.algo,
+                                 std::string{info.path.hashPart()},
+                             };
+-                            dumpPath(sourcePath, caSink, (FileSerialisationMethod) fim);
++#ifdef __APPLE__
++                            if (!apfsNar::verify(tempPath, info.narHash, info.narSize, &caSink,
++                                    fim == FileIngestionMethod::Flat))
++#endif
++                                dumpPath(sourcePath, caSink, (FileSerialisationMethod) fim);
+                             h = caSink.finish().hash;
+                             break;
+                         }
+@@ -1134,11 +1163,14 @@
                  /* Now that the content address / signed NAR contents is checked, we can move the path into place.
                     TODO: We should use atomic exchange (RENAME_EXCHANGE and renamex_np with RENAME_SWAP) if possible. */
  
@@ -945,7 +1056,7 @@
  
                  /* Clean up the staging directory. */
                  delTempDir.deletePath();
-@@ -1232,6 +1257,12 @@
+@@ -1232,6 +1264,12 @@
         wrong sort, and we need to rehash. */
      bool inMemoryAndDontNeedRestore = inMemory && methodsMatch;
  
@@ -958,7 +1069,7 @@
      if (!inMemoryAndDontNeedRestore) {
          /* Drain what we pulled so far, and then keep on pulling */
          StringSource dumpSource{dump};
-@@ -1241,13 +1272,21 @@
+@@ -1241,13 +1279,21 @@
          delTempDir = std::make_unique<AutoDelete>(tempDir);
          tempPath = tempDir / "x";
  
@@ -981,7 +1092,7 @@
  
      auto desc = ContentAddressWithReferences::fromParts(
          hashMethod,
-@@ -1275,7 +1314,23 @@
+@@ -1275,7 +1321,23 @@
          /* The path may have been created by another process in the meantime, so check again. */
          if (repair || !isValidPathUncached(dstPath)) {
  
@@ -1006,7 +1117,7 @@
  
              autoGC();
  
-@@ -1295,7 +1350,10 @@
+@@ -1295,7 +1357,10 @@
                  }
              } else {
                  /* Move the temporary path we restored above. */

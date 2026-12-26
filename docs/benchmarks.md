@@ -1,4 +1,6 @@
-# RC1 measurements
+# Import benchmarks
+
+## RC1 measurements
 
 Apple M4 Pro, macOS 27.0.1, 4 KiB APFS. Inputs: [flake.lock](../flake.lock).
 Run `nix develop -c sh native/validate35.sh --bench` on an idle machine.
@@ -103,6 +105,73 @@ script, point BASELINE at an RC1 daemon and run in `nix develop`:
 python3 native/stress35.py "$NIX_APFS_TEST_PACKAGE" --baseline "$BASELINE" --rounds 6 --clients 1 8 > build/overlap.jsonl
 python3 native/stress35.py "$NIX_APFS_TEST_PACKAGE" --baseline "$BASELINE" --rounds 6 --clients 1 8 --independent > build/disjoint.jsonl
 ```
+
+## Encoding and readback
+
+RC3 feeds Nix's content-address check and the APFS verifier from the same
+staged file bytes. Recursive addresses consume the entire NAR. Flat addresses
+consume only the file contents, while the NAR hash also covers the executable
+bit, length, framing and padding. Nix still handles self-references and checks
+the specified CA hash. Ordinary signed imports have no second pass to remove.
+The incoming NAR hash alone cannot detect a damaged staging file.
+
+Use `--timing` on a separate candidate run. No timing switch is needed for
+the paired comparison above; point BASELINE at RC2 for that comparison.
+
+```sh
+python3 native/stress35.py "$NIX_APFS_TEST_PACKAGE" --timing --rounds 6 --clients 1 8
+python3 native/stress35.py "$NIX_APFS_TEST_PACKAGE" --timing --rounds 6 --clients 1 8 --independent
+```
+
+The harness enables `NIX_APFS_NAR_TIMING` only on its isolated daemon.
+Each trial sums times over verified paths. The restore interval includes
+input, encoding and writes. Encode is the time spent by the importing thread
+submitting, encoding and joining batches. Join is a subset, including any
+work the importer takes over. Codec CPU sums thread CPU across concurrent
+blocks and overlaps input. Verify includes reads, transparent decompression,
+traversal, serialization and hash updates. The hash column times sink updates
+(including CA rewriting), not finalization. Subtracting it does **not**
+measure physical disk latency. Concurrent imports overlap; their accumulated
+times are not fractions of end-to-end elapsed time.
+
+Six-round medians in milliseconds on the same M4 Pro, xz cache, width 8.
+The shared closure had 61 ordinary paths and **zero** CA passes to merge.
+All eight independent files used recursive CA verification.
+
+| Workload | Clients | Restore | Encode | Of which join | Codec CPU | Verify | Of which hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 1 | 1182 | 174 | 39 | 691 | 174 | 44 |
+| Shared | 8 | 1413 | 192 | 46 | 735 | 184 | 45 |
+| Independent | 1 | 802 | 119 | <1 | 905 | 228 | 109 |
+| Independent | 8 | 1502 | 143 | <1 | 1050 | 263 | 115 |
+
+With timers off, the within-round median changes versus RC2 were -0.1%
+and -1.0% for one and eight independent clients. The change removes one
+logical traversal of 137.9 MiB per trial, **not** the 228–263 ms still
+needed for the combined check. The shared control moved -2.6% and -1.1%
+without eliminating any reads. Neither indicates a reliable speedup on
+these workloads. Both versions produced identical manifests and file
+allocation.
+
+A directory-heavy case did benefit. A recursive nixpkgs source NAR
+(220,304,744 bytes; 56,501 files) was replayed from a signed uncompressed
+cache to one client, alternating RC2/RC3 order in four pairs. Median
+elapsed time fell from **16.45 to 14.02 s**. The within-pair reduction
+was 13.5% (range 6.5–16.7%). Two additional profiled RC3 imports spent
+0.57 s in importer-side encoding, 0.85 s of codec CPU and 3.22 s in
+verification, including 0.45 s of hash updates. Skipping a second tree
+walk matters more here than skipping a second sequential read.
+
+All ten directory runs passed stock verification with the same manifest,
+6,587 compressed files and 137,252,836 encoded input bytes. The separate
+experiment's exact allocation equality check failed: file blocks ranged
+from 240.95 to 243.40 MiB, including variation within a version. Do not
+infer a space saving from this change. For a smaller recursive tree
+(cm-super-15878-tex, 840 files, xz cache), the six-pair change was only
+-1.0%. To repeat either directory experiment with an available recursive
+source, pass `([path], *make_cache(d, [path], compression=...))` to
+`stress35.replay` with width 8, one client and `independent=True`.
+Use a fresh temporary root per run and separate profiling from comparisons.
 
 ## Path through the system
 

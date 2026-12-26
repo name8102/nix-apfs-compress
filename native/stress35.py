@@ -41,11 +41,38 @@ def independent_cache(d, count, compression):
     return paths, *make_cache(d, paths, compression, source=source)
 
 
-def replay(binary, d, args, width, n, independent=False):
+def timings(log, reports):
+    rows = re.findall(
+        rb"APFS_TIMING mode=(nar|recursive|flat) bytes=(\d+) restore=(\d+) encode=(\d+) "
+        rb"join=(\d+) cpu=(\d+) verify=(\d+) hash=(\d+)",
+        log,
+    )
+    assert len(rows) == reports and rows, (len(rows), reports)
+    sums = [sum(map(int, column)) for column in list(zip(*rows, strict=True))[1:]]
+    size, restore, encode, join, cpu, verify, hashing = sums
+    assert size and restore >= encode >= join and cpu and verify >= hashing > 0, sums
+    return dict(
+        modes={
+            mode.decode(): sum(row[0] == mode for row in rows)
+            for mode in (b"nar", b"recursive", b"flat")
+        },
+        nar_bytes=size,
+        restore_ns=restore,
+        encode_ns=encode,
+        join_ns=join,
+        codec_cpu_ns=cpu,
+        verify_ns=verify,
+        hash_ns=hashing,
+    )
+
+
+def replay(binary, d, args, width, n, independent=False, *, timing=False):
     paths, cache, public, records = args
     base = initialize(d, public)
     env = dict(base, NIX_APFS_NAR="1" if width else "0", NIX_APFS_NAR_WIDTH=str(width or 1))
     env["NIX_APFS_NAR_STATS"] = "1"
+    if timing:
+        env["NIX_APFS_NAR_TIMING"] = "1"
     with daemon(binary if width else STOCK, d, env, report_pid=True) as (client, pid):
         monitor = sp.Popen(
             [PROJECT / "build/nix35/worker-memory", str(pid)], stdin=sp.PIPE, stdout=sp.PIPE
@@ -99,7 +126,13 @@ def replay(binary, d, args, width, n, independent=False):
         peak, workers, samples = map(int, data.split())
         assert workers >= min(n, 2) and samples >= 2, data
     result = validate(d, base, records, tools=not independent)
-    stats = re.findall(rb"APFS_NAR files=(\d+) logical=(\d+)", (d / "daemon.log").read_bytes())
+    log = (d / "daemon.log").read_bytes()
+    stats = re.findall(rb"APFS_NAR files=(\d+) logical=(\d+)", log)
+    if timing:
+        result["timing"] = timings(log, len(stats))
+        if independent:
+            assert result["timing"]["modes"]["recursive"] == len(records)
+            assert result["timing"]["nar_bytes"] == sum(n for _, n in records.values())
     assert sum(int(files) for files, _ in stats) == result["compressed"], stats
     assert bool(result["compressed"]) == bool(width), result
     return dict(
@@ -126,11 +159,18 @@ def main():
     )
     parser.add_argument("--clients", nargs="+", type=int, choices=(1, 2, 4, 8), default=[4, 8])
     parser.add_argument("--compression", choices=("none", "xz"), default="xz")
+    parser.add_argument(
+        "--timing", action="store_true", help="profile candidate only, without control runs"
+    )
     args = parser.parse_args()
+    if args.timing and args.baseline:
+        parser.error("use a separate uninstrumented run for baseline comparisons")
     if args.rounds < 1 or len(args.clients) != len(set(args.clients)):
         parser.error("expected positive rounds and distinct client counts")
     assert __debug__ and os.geteuid() != 0
     cases = [("stock", STOCK, 0), ("candidate", args.binary.resolve(strict=True), 8)]
+    if args.timing:
+        cases = cases[1:]
     if args.baseline:
         cases.append(("baseline", args.baseline.resolve(strict=True), 8))
     with tempfile.TemporaryDirectory(dir="/private/tmp") as temp:
@@ -149,7 +189,15 @@ def main():
             for clients in args.clients:
                 for variant, binary, width in order:
                     with tempfile.TemporaryDirectory(dir=d) as root:
-                        data = replay(binary, Path(root), cfg, width, clients, args.independent)
+                        data = replay(
+                            binary,
+                            Path(root),
+                            cfg,
+                            width,
+                            clients,
+                            args.independent,
+                            timing=args.timing,
+                        )
                         data.update(
                             trial=trial,
                             variant=variant,

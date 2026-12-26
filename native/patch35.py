@@ -116,9 +116,20 @@ apfsNar::Session *& apfsNar::current()
     (
         "                if (info.ca) {",
         """#ifdef __APPLE__
-                apfsNar::verify(tempPath, info.narHash, info.narSize);
+                // Git uses a distinct tree representation. Flat and recursive
+                // CA imports share their readback with the NAR verifier below.
+                if (!info.ca || info.ca->method.getFileIngestionMethod() == FileIngestionMethod::Git)
+                    apfsNar::verify(tempPath, info.narHash, info.narSize);
 #endif
                 if (info.ca) {""",
+    ),
+    (
+        "                            dumpPath(sourcePath, caSink, (FileSerialisationMethod) fim);",
+        """#ifdef __APPLE__
+                            if (!apfsNar::verify(tempPath, info.narHash, info.narSize, &caSink,
+                                    fim == FileIngestionMethod::Flat))
+#endif
+                                dumpPath(sourcePath, caSink, (FileSerialisationMethod) fim);""",
     ),
     (
         """                /* Delete the path for good measure even if not repairing. */

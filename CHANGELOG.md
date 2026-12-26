@@ -1,5 +1,13 @@
 # Changes
 
+## 0.9.0rc3 — private candidate
+
+- Read compressed staging files once for both NAR and recursive or flat
+  content-address verification. Preserve independent hashes, NAR sizes,
+  signature policy and verification before publication or repair.
+- Add [opt-in stage timing](docs/benchmarks.md#encoding-and-readback) and
+  tests that distinguish wrong content addresses from damaged staging files.
+
 ## 0.9.0rc2 — private candidate
 
 - Overlap encoding of completed 64 KiB slots with incoming NAR data for
