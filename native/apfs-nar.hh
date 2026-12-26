@@ -4,7 +4,8 @@
 #include <array>
 #include <cerrno>
 #include <compression.h>
-#include <dispatch/dispatch.h>
+#include "nix35-pool.hh"
+#include <unistd.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +36,7 @@ struct Session {
     Session *previous;
     std::set<std::pair<dev_t, ino_t>> written;
     uint64_t logical = 0, payload = 0, index = 0, blocks = 0;
+    BatchPool pool;
     bool encoding = true;
 
     Session() : previous(current())
@@ -72,6 +74,9 @@ inline bool preserve(const char *path)
 
 class Writer {
     static constexpr size_t chunk = 65536;
+    static constexpr size_t forkThreshold = 16384;
+    struct Header { uint32_t magic, type; uint64_t length; };
+    static_assert(sizeof(Header) == 16);
     int fd;
     Session &session;
     const uint64_t size;
@@ -95,7 +100,7 @@ class Writer {
     std::array<size_t, maxWidth> lengths{};
     std::vector<uint32_t> offsets;
 
-    // No exception, allocation, fd access or TLS lookup on dispatch workers.
+    // No exception, allocation, fd access or TLS lookup on encoder threads.
     static void encode(void *context, size_t i) noexcept
     {
         auto &w = *static_cast<Writer *>(context);
@@ -109,9 +114,9 @@ class Writer {
     {
         const size_t count = (used + chunk - 1) / chunk;
         if (count == 1) encode(this, 0);
-        else dispatch_apply_f(count, DISPATCH_APPLY_AUTO, this, encode);
+        else session.pool.apply(count, this, encode);
 
-        // dispatch_apply_f joins before return. Pack in order and submit one
+        // BatchPool completes before return. Pack in order and submit one
         // resource-fork write. The packed prefix cannot overlap a later slot.
         const auto start = offsets.back();
         size_t packed = 0;
@@ -131,12 +136,18 @@ class Writer {
     }
 
 public:
+    static bool accepts(uint64_t n)
+    {
+        // On 4 KiB APFS a type-11 attribute over 128 B costs a whole block.
+        return (n && n < 512) || (n > 4096 && n <= 0x7ff00000ULL);
+    }
+
     static std::unique_ptr<Writer> start(int fd, uint64_t size)
     {
         auto *s = current();
         // Choose the representation before consuming any bytes. Even a worst
         // case 2x expansion must fit the type-12 32-bit offset table.
-        if (!s || !s->encoding || size < 16384 || size > 0x7ff00000ULL) return {};
+        if (!s || !s->encoding || !accepts(size)) return {};
         struct statfs fs{};
         check(::fstatfs(fd,&fs), "APFS NAR volume");
         if (std::strcmp(fs.f_fstypename,"apfs")) return {};
@@ -169,29 +180,71 @@ public:
         }
     }
 
-    void finish()
+    // Small files fit in the first batch. Never allocate a resource fork
+    // for them; when the inline budget is exceeded retain the original bytes.
+    bool finish(bool writePlain = true)
     {
         if (remaining) throw std::runtime_error("short NAR contents");
-        if (used) emit();
-        // All supported macOS architectures are little endian. Publish the
-        // compressed flag last, after both the offset table and header exist.
-        const auto bytes = offsets.size()*sizeof(uint32_t);
-        if (offsets.front()!=bytes) throw std::runtime_error("APFS NAR index mismatch");
-        check(::fsetxattr(fd,"com.apple.ResourceFork",offsets.data(),bytes,0,0),
-            "write APFS NAR index");
-        struct Header { uint32_t magic, type; uint64_t length; };
-        static_assert(sizeof(Header)==16);
-        Header h{0x636d7066,12,size};
-        check(::fsetxattr(fd,"com.apple.decmpfs",&h,sizeof(h),0,XATTR_CREATE),
-            "write APFS NAR header");
+        size_t indexBytes = sizeof(Header);
+        if (size < forkThreshold) {
+            const size_t limit = size < 512 ? 128 : 3802;
+            const auto n = compression_encode_buffer(output.get() + sizeof(Header),
+                limit - sizeof(Header), input.get(), used, scratch.get(), COMPRESSION_LZFSE);
+            if (!n) {
+                if (writePlain) {
+                    size_t pos = 0;
+                    while (pos < used) {
+                        auto rc = ::write(fd, input.get() + pos, used - pos);
+                        if (rc < 0 && errno == EINTR) continue;
+                        check(rc, "write uncompressed small file");
+                        if (!rc) throw std::runtime_error("short APFS fallback write");
+                        pos += rc;
+                    }
+                }
+                return false;
+            }
+            Header h{0x636d7066,11,size};
+            std::memcpy(output.get(), &h, sizeof(h));
+            check(::fsetxattr(fd,"com.apple.decmpfs",output.get(),sizeof(h)+n,0,XATTR_CREATE),
+                "write inline APFS data");
+            session.payload += n;
+            ++session.blocks;
+        } else {
+            if (used) emit();
+            const auto bytes = offsets.size()*sizeof(uint32_t);
+            if (offsets.front()!=bytes) throw std::runtime_error("APFS NAR index mismatch");
+            check(::fsetxattr(fd,"com.apple.ResourceFork",offsets.data(),bytes,0,0),
+                "write APFS NAR index");
+            Header h{0x636d7066,12,size};
+            check(::fsetxattr(fd,"com.apple.decmpfs",&h,sizeof(h),0,XATTR_CREATE),
+                "write APFS NAR header");
+            indexBytes += bytes;
+        }
+        // Publish the compressed flag only after all data and metadata exist.
         struct stat st{};
         check(::fstat(fd,&st),"stat APFS NAR output");
         if (!S_ISREG(st.st_mode) || st.st_size || st.st_nlink!=1 || st.st_flags)
             throw std::runtime_error("unexpected APFS NAR output");
         check(::fchflags(fd,UF_COMPRESSED),"activate APFS NAR");
         session.written.emplace(st.st_dev, st.st_ino);
-        session.index += bytes+sizeof(h);
+        session.index += indexBytes;
         session.logical += size;
+        return true;
+    }
+
+    template<class Interrupt>
+    bool fromFile(int src, Interrupt interrupt)
+    {
+        std::array<char, chunk> buffer;
+        while (true) {
+            interrupt();
+            auto got = ::read(src, buffer.data(), buffer.size());
+            if (got < 0 && errno == EINTR) continue;
+            check(got, "read APFS source");
+            if (!got) break;
+            append({buffer.data(), static_cast<size_t>(got)});
+        }
+        return finish(false);
     }
 };
 }

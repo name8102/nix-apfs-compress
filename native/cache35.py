@@ -136,7 +136,7 @@ def daemon(binary, d, env, untrusted=True, report_pid=False):
         client = {k: v for k, v in env.items() if not k.startswith("NIX_APFS")}
         client["NIX_REMOTE"] = "unix://" + str(address)
         info = json.loads(run([STOCK / "bin/nix", "store", "info", "--json"], client).stdout)
-        assert info["trusted"] != untrusted and info["version"] == "2.35.6"
+        assert info["trusted"] != untrusted and info["version"].startswith("2.35.")
         yield (client, proc.pid) if report_pid else client
     except BaseException:
         print(log.read_text()[-1100:], flush=True)
@@ -171,7 +171,7 @@ def validate(d, env, records):
     for command, args, expected in [
         ("jq", ["-n", "3+4"], b"7"),
         ("rg", ["--version"], b"ripgrep"),
-        ("nix", ["--version"], b"nix (Nix) 2.35.6"),
+        ("nix", ["--version"], b"nix (Nix) 2.35."),
     ]:
         p = next(
             (

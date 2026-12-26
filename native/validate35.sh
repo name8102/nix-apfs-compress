@@ -21,8 +21,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 test -x "$bin/bin/nix-daemon"
-test "$("$bin/bin/nix" --version)" = "nix (Nix) 2.35.6"
-test "$(/run/current-system/sw/bin/nix --version)" = "nix (Nix) 2.35.6"
+"$bin/bin/nix" --version | grep -Eq '^nix \(Nix\) 2\.35\.'
+/run/current-system/sw/bin/nix --version | grep -Eq '^nix \(Nix\) 2\.35\.'
 python3 -B -c 'import sys; assert sys.version_info >= (3,11) and __debug__'
 cc -Wall -Wextra -Werror -O2 native/measure.c -o "$out/measure"
 cc -Wall -Wextra -Werror -O2 native/worker-memory.c -o "$out/worker-memory"

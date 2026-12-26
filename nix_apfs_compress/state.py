@@ -47,7 +47,7 @@ class State:
             self.put("baseline", baseline)
         if self.get("policy") != policy:
             with self.db:
-                self.db.execute("UPDATE jobs SET status='pending' WHERE status='skipped'")
+                self.db.execute("UPDATE jobs SET status='pending',saved=0,reason=''")
             self.put("policy", policy)
         return baseline
 

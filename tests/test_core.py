@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from nix_apfs_compress.apfs import Skip, remove_private, scan
-from nix_apfs_compress.engine import Policy, worth
+from nix_apfs_compress.engine import Policy
 from nix_apfs_compress.state import State
 from nix_apfs_compress.store import Busy, Invalid, Item, Store, lock
 
@@ -47,9 +47,6 @@ class Core(unittest.TestCase):
             self.fail("stale lock was accepted")
 
     def test_policy(self):
-        self.assertTrue(worth(100, 90, 10))
-        self.assertFalse(worth(100, 91, 10))
-        self.assertFalse(worth(100, 100, 0))
         with self.assertRaises(ValueError):
             Policy(min_percent=101)
 

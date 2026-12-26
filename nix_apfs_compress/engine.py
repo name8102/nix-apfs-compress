@@ -16,7 +16,7 @@ from .store import Busy, Invalid, Item, fingerprint, identity, lock
 
 @dataclass(frozen=True)
 class Policy:
-    min_file: int = 4096
+    min_file: int = 1
     min_percent: int = 10
 
     def __post_init__(self):
@@ -25,10 +25,6 @@ class Policy:
 
 
 DEFAULT_POLICY = Policy()
-
-
-def worth(before, after, percent):
-    return after < before and (before - after) * 100 >= before * percent
 
 
 def matches(path, expected):
@@ -87,7 +83,7 @@ class Worker:
                 apfs.remove_private(p)
 
     def cleanup(self):
-        for p in (self.snapshot, self.candidate):
+        for p in (self.snapshot, self.candidate, self.work / "encoding"):
             apfs.remove_private(p)
         if self.busy(self.retired, self.work):
             apfs.move_new(self.retired, self.work / ("held-" + uuid.uuid4().hex))
@@ -161,15 +157,17 @@ class Worker:
         self.mark("writing", txn)
         with self.locked(item):
             self.ensure_current(item, stamp)
-            apfs.clone(src, self.snapshot)
+            apfs.clone(src, self.candidate)
         self.checkpoint("cloned")
         apfs.require_space(self.work, source)
-        apfs.ditto(self.snapshot, self.candidate, self.work, self.lease)
-        after = apfs.restore_metadata(source, self.candidate, system=self.store.system)
-        if not after.compressed or not worth(
-            source.allocated, after.allocated, self.policy.min_percent
-        ):
+        inline, forked = apfs.encode(self.work, self.policy, self.lease)
+        if not inline + forked:
             raise apfs.Skip("insufficient savings")
+        after = apfs.restore_metadata(source, self.candidate, system=self.store.system)
+        if after.compressed != source.compressed + inline + forked:
+            raise Invalid("compressed file count changed unexpectedly")
+        if after.allocated >= source.allocated:
+            raise apfs.Skip("no net allocation savings")
         # The registered NAR is authoritative. Only read back a publishable copy.
         self.verify(self.candidate, item.hash, self.work, self.lease)
         txn["new"] = identity(self.candidate)
@@ -195,7 +193,9 @@ class Worker:
             "after": after.allocated,
             "saved": saved,
             "files": after.files,
-            "compressed_files": after.compressed,
+            "compressed_files": inline + forked,
+            "inline_files": inline,
+            "fork_files": forked,
         }
 
     def process(self, item):

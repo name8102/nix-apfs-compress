@@ -120,7 +120,7 @@ def check(args, d):
                 if (d / "sock").is_socket():
                     env["NIX_REMOTE"] = "unix://" + str(d / "sock")
                     info = json.loads(call("nix", "store", "info", "--json"))
-                    assert info["version"] == "2.35.6" and info["trusted"] != untrusted, info
+                    assert info["version"].startswith("2.35.") and info["trusted"] != untrusted, info
                     return proc
                 time.sleep(0.025)
             raise TimeoutError("private daemon failed to start")
@@ -154,7 +154,7 @@ def check(args, d):
         def check_fixture():
             verify(p)
             for name in ("dir/data", "bin", "random", "small"):
-                filecheck(p / name, name != "small")
+                filecheck(p / name, True)
                 assert (p / name).read_bytes() == (fixture / name).read_bytes()
             assert os.readlink(p / "sym") == "dir/data"
             assert sp.check_output([p / "bin"], env=env) == b"success\n"
@@ -162,7 +162,7 @@ def check(args, d):
         check_fixture()
         # Also hit the small buffered NAR branch.
         small = d / "buffered"
-        small.write_bytes(b"b" * 17000)
+        small.write_bytes(b"b" * 8192)
         buffered = Path(call("nix-store", "--add", small))
         filecheck(buffered, True)
         verify(buffered)
@@ -218,7 +218,7 @@ echo "$out" > "$out/self"'''
         assert os.path.samefile(out / "sub/hard", out / "hard2")
         assert os.readlink(out / "link") == "sub/data"
         assert (out / "self").read_text().strip() == str(out)
-        filecheck(out / "tiny", False)
+        filecheck(out / "tiny", True)
         assert (out / "sub/data").read_bytes() == bytes(4194304)
         assert (out / "sub").stat().st_mtime == 1 and out.stat().st_mtime == 1
         assert build("apfs-local", script, opts=("--check",)) == [out]

@@ -14,7 +14,7 @@ namespace nix::apfsNar {
 inline bool eligible(const struct stat & st)
 {
     return S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == ::geteuid()
-        && !st.st_flags && st.st_size >= 16384 && st.st_size <= 0x7ff00000LL
+        && !st.st_flags && Writer::accepts(st.st_size)
         && st.st_blocks * 512 >= st.st_size;
 }
 
@@ -62,22 +62,17 @@ inline void compressFile(const std::filesystem::path & path, int stage, const st
     AutoCloseFD dst{::openat(stage, "compressed", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
     if (!dst) throw SysError("creating APFS output file");
     auto writer = sameProvenance(src.get(), dst.get()) ? Writer::start(dst.get(), st.st_size) : nullptr;
-    if (!writer) {
+    if (!writer || !writer->fromFile(src.get(), [] { checkInterrupt(); })) {
         check(::unlinkat(stage, "compressed", 0), "removing unused APFS output");
         return;
     }
-    std::array<char, 65536> buffer;
-    while (true) {
-        checkInterrupt();
-        auto got = ::read(src.get(), buffer.data(), buffer.size());
-        if (got < 0 && errno == EINTR) continue;
-        if (got < 0) throw SysError("reading APFS build output");
-        if (!got) break;
-        writer->append({buffer.data(), static_cast<size_t>(got)});
-    }
-    writer->finish();
     struct stat newSt{};
     check(::fstat(dst.get(), &newSt), "stat compressed output");
+    if (newSt.st_blocks >= st.st_blocks) {
+        current()->written.erase({newSt.st_dev, newSt.st_ino});
+        check(::unlinkat(stage, "compressed", 0), "removing unprofitable APFS output");
+        return;
+    }
     if (newSt.st_gid != st.st_gid)
         check(::fchown(dst.get(), st.st_uid, st.st_gid), "set APFS output group");
     check(::fchmod(dst.get(), st.st_mode & 0777), "set APFS output mode");

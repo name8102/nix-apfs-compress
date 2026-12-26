@@ -38,18 +38,7 @@ writer = writer.replace(
     "throw std::system_error(errno, std::generic_category(), what);",
     'throw SysError("%s", what);',
 ).replace("throw std::runtime_error(", "throw Error(")
-writer = writer.replace("#include <dispatch/dispatch.h>", '#include "apfs-pool.hh"')
-writer = writer.replace(
-    "    bool encoding = true;", "    BatchPool pool;\n    bool encoding = true;"
-)
-writer = writer.replace(
-    "dispatch_apply_f(count, DISPATCH_APPLY_AUTO, this, encode)",
-    "session.pool.apply(count, this, encode)",
-)
-writer = writer.replace("dispatch workers", "encoder threads").replace(
-    "dispatch_apply_f joins", "BatchPool completes"
-)
-assert "dispatch" not in writer and "session.pool.apply" in writer
+writer = writer.replace('"nix35-pool.hh"', '"apfs-pool.hh"')
 diff("apfs-nar.hh", "", writer)
 for name in ("restore", "output", "pool"):
     diff("apfs-" + name + ".hh", "", (repo / f"native/nix35-{name}.hh").read_text())
@@ -150,8 +139,7 @@ apfsNar::Session *& apfsNar::current()
         """#ifdef __APPLE__
     apfsNar::Session apfsImport;
     // Stage compressed additions privately and check before replacing a repair target.
-    bool apfsArchive = apfsNar::current() && dumpMethod == FileSerialisationMethod::NixArchive
-        && (!inMemory || dump.size() >= 16384);
+    bool apfsArchive = apfsNar::current() && dumpMethod == FileSerialisationMethod::NixArchive;
 #endif
     if (!inMemoryAndDontNeedRestore) {""",
     ),

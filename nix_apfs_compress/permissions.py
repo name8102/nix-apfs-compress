@@ -10,7 +10,7 @@ import stat
 from functools import lru_cache
 from pathlib import Path
 
-from .apfs import DEFAULT_BIN, Skip
+from .apfs import DEFAULT_BIN, Skip, encoder
 from .store import Invalid, owned_dir
 
 
@@ -98,14 +98,15 @@ def check_nix(store):
         store.var / "profiles/per-user/root",
     ]:
         trusted_node(p)
-    actual = (DEFAULT_BIN / "nix-hash").resolve(strict=True)
-    if not actual.is_relative_to(store.dir):
-        raise Invalid("Unexpected Lix executable location")
-    for component in actual.parents:
-        if component == store.dir:
-            break
-        trusted_node(component)
-    trusted_node(actual, regular=True)
+    for tool in (DEFAULT_BIN / "nix-hash", encoder()):
+        actual = tool.resolve(strict=True)
+        if not actual.is_relative_to(store.dir):
+            raise Invalid(f"Expected a Nix Store executable: {actual}")
+        for component in actual.parents:
+            if component == store.dir:
+                break
+            trusted_node(component)
+        trusted_node(actual, regular=True)
 
 
 def check_work(store, *, create=False):

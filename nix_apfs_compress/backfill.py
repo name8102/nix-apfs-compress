@@ -1,6 +1,7 @@
 """One explicit system-store pass, independent of the retired launchd enrollment."""
 
 import os
+import stat
 import subprocess
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -14,7 +15,7 @@ from .permissions import check_nix, check_work
 from .state import state_file
 from .store import Invalid, Store
 
-POLICY = Policy(min_file=16384, min_percent=10)
+POLICY = Policy()
 
 
 class SystemStore(Store):
@@ -40,10 +41,20 @@ class SystemStore(Store):
         check_work(self, create=True)
 
     def query(self, predicate="1", args=()):
-        # A NAR smaller than a block candidate cannot contain one.
-        if predicate == "1":
-            return super().query("narSize >= ?", (POLICY.min_file,))
-        return super().query(predicate, args)
+        items = super().query(predicate, args)
+        if predicate != "1":
+            return items
+        # Avoid queuing tens of thousands of single-file derivations which
+        # cannot save a block. A directory can contain tiny inline candidates.
+        selected = []
+        for item in items:
+            try:
+                st = (self.dir / item.name).lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and apfs.candidate(st)):
+                selected.append(item)
+        return selected
 
 
 # Slot numbers are durable: recover all journals before redistributing pending jobs.
@@ -80,7 +91,7 @@ class Group:
         return result.result()
 
 
-def parallel_pass(main, limit=None):
+def parallel_pass(main, limit=None, *, path=None):
     work = main.work
 
     def occupied(paths):
@@ -112,6 +123,13 @@ def parallel_pass(main, limit=None):
         if action != "idle":
             yield {"recovered": action}
         w.reap()
+    if path is not None:
+        if path.parent != main.store.dir or not (item := main.store.lookup(path.name)):
+            raise Invalid("Expected an exact registered Store path")
+        yield main.process(item)
+        return
+
+    main.state.configure(main.store, False, vars(main.policy))
     main.state.discover(main.store, full=True)
     jobs = iter(main.state.pending(limit=limit))
     stop = Event()

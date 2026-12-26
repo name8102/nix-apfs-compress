@@ -29,13 +29,13 @@ def validate(old, new, binary):
     shell, flag, command = old["ProgramArguments"]
     assert shell == "/bin/sh" and flag == "-c"
     prefix = "/bin/wait4path /nix/store && exec "
-    assert command.startswith(prefix) and command.endswith("-nix-2.35.6/bin/nix-daemon")
-    assert "NIX_APFS_NAR" not in old["EnvironmentVariables"]
-    assert re.fullmatch(r"/nix/store/[a-z0-9]{32}-nix-2\.35\.6", str(binary))
+    assert command.startswith(prefix) and re.fullmatch(r"/nix/store/[a-z0-9]{32}-nix-2\.35\.\d+(?:\+\d+)?/bin/nix-daemon", command[len(prefix):])
+    assert old["EnvironmentVariables"].get("NIX_APFS_NAR") in (None, "1")
+    assert re.fullmatch(r"/nix/store/[a-z0-9]{32}-nix-2\.35\.\d+(?:\+\d+)?", str(binary))
     expected["ProgramArguments"][-1] = prefix + str(binary / "bin/nix-daemon")
     expected["EnvironmentVariables"]["NIX_APFS_NAR"] = "1"
     assert expected == new, "unexpected changes to the daemon plist"
-    assert old != new and (binary / "bin/nix-daemon").is_file()
+    assert (binary / "bin/nix-daemon").is_file()
 
 
 def run(binary, system):
@@ -58,7 +58,10 @@ def run(binary, system):
         pass
     else:
         raise AssertionError("unexpected plist accepted")
-    print("only two approved differences, package reference retained", flush=True)
+    print("daemon settings validated, package reference retained", flush=True)
+    # Rehearse a stock rollback even when the live system is already patched.
+    old["ProgramArguments"][-1] = "/bin/wait4path /nix/store && exec /run/current-system/sw/bin/nix-daemon"
+    old["EnvironmentVariables"].pop("NIX_APFS_NAR", None)
     domain = "gui/" + str(os.getuid())
     label = "local.nix-apfs.rehearsal-" + uuid.uuid4().hex
     address = domain + "/" + label
@@ -94,8 +97,7 @@ def run(binary, system):
                 else:
                     raise TimeoutError("isolated daemon did not create its socket")
                 assert (
-                    json.loads(invoke("store", "info", "--json", tool="nix"))["version"]
-                    == "2.35.6"
+                    json.loads(invoke("store", "info", "--json", tool="nix"))["version"].startswith("2.35.")
                 )
                 yield
             except BaseException:

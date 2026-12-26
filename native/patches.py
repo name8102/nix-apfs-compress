@@ -35,6 +35,7 @@ def generate(release):
             new = new.replace(before, after, 1)
         patch(name, old, new)
 
+    patch("libutil/nix35-pool.hh", "", (root / "native/nix35-pool.hh").read_text())
     patch("libutil/apfs-nar.hh", "", writer)
     define = (
         "namespace nix {\n",

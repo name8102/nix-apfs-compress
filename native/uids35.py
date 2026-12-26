@@ -121,7 +121,7 @@ def trial(binary):
                 info = json.loads(
                     run([STOCK / "bin/nix", "store", "info", "--json"], env).stdout
                 )
-                assert not info["trusted"] and info["version"] == "2.35.6"
+                assert not info["trusted"] and info["version"].startswith("2.35.")
                 for name in ("first", "second"):
                     file = d / ("nix-apfs-" + name)
                     file.write_bytes((b"nix-apfs" + os.urandom(8)) * 65536)

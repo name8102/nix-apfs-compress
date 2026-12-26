@@ -37,13 +37,13 @@ class Backfill(unittest.TestCase):
         ):
             self.assertEqual(main(["backfill", "--limit", "7"]), 0)
             w = worker.return_value.__enter__.return_value
-            parallel.assert_called_once_with(w, 7)
+            parallel.assert_called_once_with(w, 7, path=None)
 
     def test_size_filter_does_not_hide_replacements(self):
         store = object.__new__(SystemStore)
         with patch.object(Store, "query", return_value=[]) as query:
             store.query()
-            query.assert_called_once_with("narSize >= ?", (16384,))
+            query.assert_called_once_with("1", ())
             store.lookup("example")
             query.assert_called_with("path=?", ("/nix/store/example",))
 

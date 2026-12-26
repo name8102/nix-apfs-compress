@@ -23,7 +23,7 @@ class Runtime(unittest.TestCase):
 
     def test_already_compressed_or_small(self):
         with lab() as t, worker(t.store) as w:
-            tiny = t.sample("tiny", 100)
+            tiny = t.sample("tiny", 1024)
             big = t.sample("big")
             original = identity(t.path(tiny))
             out = list(w.cycle())

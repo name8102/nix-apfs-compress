@@ -81,6 +81,10 @@ def check(binary, d):
     for size in [
         0,
         1,
+        511,
+        512,
+        4096,
+        4097,
         16383,
         16384,
         16385,
@@ -93,15 +97,16 @@ def check(binary, d):
         1048577,
     ]:
         (inputs / str(size)).write_bytes(os.urandom(size))
+    (inputs / "inline").write_bytes(b"x" * 16383)
+    (inputs / "inline-tiny").write_bytes(b"x" * 511)
     p = add(inputs)
 
     def compare():
         verify(p)
         for f in inputs.iterdir():
             data = p / f.name
-            assert bool(data.stat().st_flags & stat.UF_COMPRESSED) == (int(f.name) >= 16384), (
-                f.name
-            )
+            expected = f.name.startswith("inline") or f.name == "1" or int(f.name) >= 16384
+            assert bool(data.stat().st_flags & stat.UF_COMPRESSED) == expected, f.name
             assert data.read_bytes() == f.read_bytes()
 
     compare()
@@ -112,7 +117,7 @@ def check(binary, d):
     )
     compare()
     assert run([stock, "--export", p], env).stdout == export
-    print("12 boundary lengths, fsync, piped export/import and exact bytes", flush=True)
+    print("inline and fork boundaries, fsync, piped export/import and exact bytes", flush=True)
 
     cache = (d / "repair-cache").as_uri() + "?compression=none"
     # Legacy --import may discard CA metadata. Sign this cache explicitly.

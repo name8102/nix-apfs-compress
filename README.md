@@ -6,16 +6,18 @@
 
 ## 一次性补压系统 Store
 
-先更新、切换系统并完成 GC。旧版 `local.lix-apfs` 应已停用并卸载；不需要删除其恢复记录。构建后从不可变 Store 路径执行：
+[小文件实测和阈值](docs/inline.md) · [共享编码器](native/apfs-nar.hh) · [原生补压工具](native/backfill.cc)
+
+在 nix-darwin 中用同一份源码导入 `native/darwin.nix`，并将 `(pkgs.callPackage ./native/cli.nix { })` 加入系统包。旧版定时任务应已停用。不必扫描全库才能处理一个包：
 
 ```sh
-python3 build.py
-app=$(nix store add-file dist/nix-apfs-compress.pyz)
-sudo /usr/bin/python3 -I -S "$app" backfill
+nix-apfs-compress preview jq-1.8.2
+sudo /run/current-system/sw/bin/nix-apfs-compress backfill --path "$store_path"
+sudo /run/current-system/sw/bin/nix-apfs-compress backfill --limit 20
 ```
 
-可加 `--limit 20` 试跑。每次扫描现有注册路径，按路径身份续跑，状态和事务日志独立保存在 `/nix/var/nix/nix-apfs-compress-backfill`。中断后重复命令即可恢复。输出为 JSON Lines；退出码 75 表示有忙碌路径待重试，1 表示错误。最后的统计是当前登记路径的累计结果，节省量按文件分配块计算，不等于 APFS 容器可用空间增量。
+不带参数的 `backfill` 扫描全部注册路径，最多并行处理 6 个包。建议先更新和 GC。每个包只创建一份私有克隆，原生工具跳过已压缩文件，逐文件编码一次，按分配块至少节省 10% 才替换克隆里的文件。即使整个包节省不到 10% 也能受益。遇到不支持的硬链接或元数据仍跳过整个路径。协调器检查净收益和元数据，回读比对登记的 NAR 哈希，在锁内原子交换，不修改 Nix 数据库。
 
-仅处理有至少 16 KiB 候选文件的包。最多同时处理 6 个路径，各自保留独立的暂存目录和恢复日志。对私有克隆只压缩一次，校验元数据，按整个路径的分配块计算收益。节省至少 10% 的副本才会回读，与 Nix 登记的 NAR 哈希比对，通过后在锁内直接原子交换。目录占用检查和 NAR 哈希按批调用，发现占用时逐包复查。跳过部分压缩、硬链接或元数据不受支持的路径。不修改 Nix 数据库，不安装后台任务。新增内容由 daemon 负责。
+恢复日志和进度保存在 `/nix/var/nix/nix-apfs-compress-backfill`。中断后重复命令即可恢复。策略变化后重新检查已处理的包。输出 JSON Lines，节省量按文件分配块计算，不等于容器可用空间增量。退出码 75 表示忙碌待重试，1 表示错误。
 
-普通用户可用 `python3 -m nix_apfs_compress plan` 查看路径，或用 `preview` 在临时副本试压。私有 Store 的测试命令见 `python3 -m nix_apfs_compress --help`。
+开发测试：在 macOS 运行 `python3 build.py && python3 -m unittest discover`。本地预览使用 `dist/nix-apfs-compress.pyz preview jq`，需保留旁边的 apfs-pack。系统补压请使用 Nix 构建的不可变安装。

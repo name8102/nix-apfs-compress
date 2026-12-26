@@ -110,23 +110,22 @@ class Races(unittest.TestCase):
     def test_failure_before_swap(self):
         for reason in ("enospc", "corrupt"):
             with self.subTest(reason=reason), lab() as t, worker(t.store) as w:
-                orig = apfs.ditto
+                orig = apfs.encode
 
-                def fail(src, dst, work, lease, reason=reason, orig=orig):
+                def fail(work, policy, lease, reason=reason, orig=orig):
                     if reason == "enospc":
-                        dst.mkdir()
                         raise OSError(28, "synthetic ENOSPC")
                     # Keep the corrupted candidate compressible so it reaches verification.
-                    f = src / "file"
+                    f = work / "candidate/file"
                     s = f.stat()
                     f.chmod(0o644)
                     f.write_bytes(b"x" * s.st_size)
                     f.chmod(0o444)
-                    orig(src, dst, work, lease)
+                    return orig(work, policy, lease)
 
                 a = t.sample()
                 old = identity(t.path(a))
-                with patch.object(apfs, "ditto", fail):
+                with patch.object(apfs, "encode", fail):
                     result = list(w.cycle())[0]
                     self.assertEqual(result["status"], "error", result)
                 self.assertEqual(identity(t.path(a)), old)

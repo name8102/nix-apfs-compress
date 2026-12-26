@@ -54,10 +54,15 @@ def parser():
             c.add_argument(
                 "--min-file",
                 type=positive,
-                default=4096,
-                help="skip paths with no files this large",
+                default=1,
+                help="skip individual files smaller than this many bytes",
             )
-            c.add_argument("--min-percent", type=int, default=10)
+            c.add_argument(
+                "--min-percent",
+                type=int,
+                default=10,
+                help="minimum allocated block savings per file",
+            )
         if name in ("run", "watch"):
             c.add_argument(
                 "--new-only",
@@ -73,7 +78,9 @@ def parser():
                 "--reconcile", type=positive, default=900, help="seconds between repair checks"
             )
     backfill = commands.add_parser("backfill", help="Compress existing system paths once")
-    backfill.add_argument("--limit", type=positive, help="maximum paths this pass")
+    targets = backfill.add_mutually_exclusive_group()
+    targets.add_argument("--path", type=Path, help="only process this exact registered path")
+    targets.add_argument("--limit", type=positive, help="maximum paths this pass")
     return p
 
 
@@ -194,14 +201,14 @@ def main(argv=None):
             from .backfill import POLICY, SystemStore, parallel_pass
 
             with worker(SystemStore(), POLICY) as w:
-                w.state.configure(w.store, False, vars(POLICY))
-                status = report(parallel_pass(w, args.limit))
-                emit(summary=w.state.summary())
+                status = report(parallel_pass(w, args.limit, path=args.path))
+                if args.path is None:
+                    emit(summary=w.state.summary())
                 return status
         if args.command == "plan":
             plan(args)
             return 0
-        policy = Policy(getattr(args, "min_file", 4096), getattr(args, "min_percent", 10))
+        policy = Policy(getattr(args, "min_file", 1), getattr(args, "min_percent", 10))
         if args.command == "preview":
             return preview(args.packages, policy)
         with worker(Store(args.root), policy) as w:

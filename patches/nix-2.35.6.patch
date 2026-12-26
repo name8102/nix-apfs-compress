@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/libstore/apfs-nar.hh
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,252 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "nix/util/error.hh"
@@ -9,6 +9,7 @@
 +#include <cerrno>
 +#include <compression.h>
 +#include "apfs-pool.hh"
++#include <unistd.h>
 +#include <cstdint>
 +#include <cstdio>
 +#include <cstdlib>
@@ -77,6 +78,9 @@
 +
 +class Writer {
 +    static constexpr size_t chunk = 65536;
++    static constexpr size_t forkThreshold = 16384;
++    struct Header { uint32_t magic, type; uint64_t length; };
++    static_assert(sizeof(Header) == 16);
 +    int fd;
 +    Session &session;
 +    const uint64_t size;
@@ -136,12 +140,18 @@
 +    }
 +
 +public:
++    static bool accepts(uint64_t n)
++    {
++        // On 4 KiB APFS a type-11 attribute over 128 B costs a whole block.
++        return (n && n < 512) || (n > 4096 && n <= 0x7ff00000ULL);
++    }
++
 +    static std::unique_ptr<Writer> start(int fd, uint64_t size)
 +    {
 +        auto *s = current();
 +        // Choose the representation before consuming any bytes. Even a worst
 +        // case 2x expansion must fit the type-12 32-bit offset table.
-+        if (!s || !s->encoding || size < 16384 || size > 0x7ff00000ULL) return {};
++        if (!s || !s->encoding || !accepts(size)) return {};
 +        struct statfs fs{};
 +        check(::fstatfs(fd,&fs), "APFS NAR volume");
 +        if (std::strcmp(fs.f_fstypename,"apfs")) return {};
@@ -174,29 +184,71 @@
 +        }
 +    }
 +
-+    void finish()
++    // Small files fit in the first batch. Never allocate a resource fork
++    // for them; when the inline budget is exceeded retain the original bytes.
++    bool finish(bool writePlain = true)
 +    {
 +        if (remaining) throw Error("short NAR contents");
-+        if (used) emit();
-+        // All supported macOS architectures are little endian. Publish the
-+        // compressed flag last, after both the offset table and header exist.
-+        const auto bytes = offsets.size()*sizeof(uint32_t);
-+        if (offsets.front()!=bytes) throw Error("APFS NAR index mismatch");
-+        check(::fsetxattr(fd,"com.apple.ResourceFork",offsets.data(),bytes,0,0),
-+            "write APFS NAR index");
-+        struct Header { uint32_t magic, type; uint64_t length; };
-+        static_assert(sizeof(Header)==16);
-+        Header h{0x636d7066,12,size};
-+        check(::fsetxattr(fd,"com.apple.decmpfs",&h,sizeof(h),0,XATTR_CREATE),
-+            "write APFS NAR header");
++        size_t indexBytes = sizeof(Header);
++        if (size < forkThreshold) {
++            const size_t limit = size < 512 ? 128 : 3802;
++            const auto n = compression_encode_buffer(output.get() + sizeof(Header),
++                limit - sizeof(Header), input.get(), used, scratch.get(), COMPRESSION_LZFSE);
++            if (!n) {
++                if (writePlain) {
++                    size_t pos = 0;
++                    while (pos < used) {
++                        auto rc = ::write(fd, input.get() + pos, used - pos);
++                        if (rc < 0 && errno == EINTR) continue;
++                        check(rc, "write uncompressed small file");
++                        if (!rc) throw Error("short APFS fallback write");
++                        pos += rc;
++                    }
++                }
++                return false;
++            }
++            Header h{0x636d7066,11,size};
++            std::memcpy(output.get(), &h, sizeof(h));
++            check(::fsetxattr(fd,"com.apple.decmpfs",output.get(),sizeof(h)+n,0,XATTR_CREATE),
++                "write inline APFS data");
++            session.payload += n;
++            ++session.blocks;
++        } else {
++            if (used) emit();
++            const auto bytes = offsets.size()*sizeof(uint32_t);
++            if (offsets.front()!=bytes) throw Error("APFS NAR index mismatch");
++            check(::fsetxattr(fd,"com.apple.ResourceFork",offsets.data(),bytes,0,0),
++                "write APFS NAR index");
++            Header h{0x636d7066,12,size};
++            check(::fsetxattr(fd,"com.apple.decmpfs",&h,sizeof(h),0,XATTR_CREATE),
++                "write APFS NAR header");
++            indexBytes += bytes;
++        }
++        // Publish the compressed flag only after all data and metadata exist.
 +        struct stat st{};
 +        check(::fstat(fd,&st),"stat APFS NAR output");
 +        if (!S_ISREG(st.st_mode) || st.st_size || st.st_nlink!=1 || st.st_flags)
 +            throw Error("unexpected APFS NAR output");
 +        check(::fchflags(fd,UF_COMPRESSED),"activate APFS NAR");
 +        session.written.emplace(st.st_dev, st.st_ino);
-+        session.index += bytes+sizeof(h);
++        session.index += indexBytes;
 +        session.logical += size;
++        return true;
++    }
++
++    template<class Interrupt>
++    bool fromFile(int src, Interrupt interrupt)
++    {
++        std::array<char, chunk> buffer;
++        while (true) {
++            interrupt();
++            auto got = ::read(src, buffer.data(), buffer.size());
++            if (got < 0 && errno == EINTR) continue;
++            check(got, "read APFS source");
++            if (!got) break;
++            append({buffer.data(), static_cast<size_t>(got)});
++        }
++        return finish(false);
 +    }
 +};
 +}
@@ -330,7 +382,7 @@
 +#endif
 --- /dev/null
 +++ b/src/libstore/apfs-output.hh
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,112 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "apfs-restore.hh"
@@ -347,7 +399,7 @@
 +inline bool eligible(const struct stat & st)
 +{
 +    return S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == ::geteuid()
-+        && !st.st_flags && st.st_size >= 16384 && st.st_size <= 0x7ff00000LL
++        && !st.st_flags && Writer::accepts(st.st_size)
 +        && st.st_blocks * 512 >= st.st_size;
 +}
 +
@@ -395,22 +447,17 @@
 +    AutoCloseFD dst{::openat(stage, "compressed", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
 +    if (!dst) throw SysError("creating APFS output file");
 +    auto writer = sameProvenance(src.get(), dst.get()) ? Writer::start(dst.get(), st.st_size) : nullptr;
-+    if (!writer) {
++    if (!writer || !writer->fromFile(src.get(), [] { checkInterrupt(); })) {
 +        check(::unlinkat(stage, "compressed", 0), "removing unused APFS output");
 +        return;
 +    }
-+    std::array<char, 65536> buffer;
-+    while (true) {
-+        checkInterrupt();
-+        auto got = ::read(src.get(), buffer.data(), buffer.size());
-+        if (got < 0 && errno == EINTR) continue;
-+        if (got < 0) throw SysError("reading APFS build output");
-+        if (!got) break;
-+        writer->append({buffer.data(), static_cast<size_t>(got)});
-+    }
-+    writer->finish();
 +    struct stat newSt{};
 +    check(::fstat(dst.get(), &newSt), "stat compressed output");
++    if (newSt.st_blocks >= st.st_blocks) {
++        current()->written.erase({newSt.st_dev, newSt.st_ino});
++        check(::unlinkat(stage, "compressed", 0), "removing unprofitable APFS output");
++        return;
++    }
 +    if (newSt.st_gid != st.st_gid)
 +        check(::fchown(dst.get(), st.st_uid, st.st_gid), "set APFS output group");
 +    check(::fchmod(dst.get(), st.st_mode & 0777), "set APFS output mode");
@@ -656,20 +703,19 @@
  
                  /* Clean up the staging directory. */
                  delTempDir.deletePath();
-@@ -1232,6 +1256,12 @@
+@@ -1232,6 +1256,11 @@
         wrong sort, and we need to rehash. */
      bool inMemoryAndDontNeedRestore = inMemory && methodsMatch;
  
 +#ifdef __APPLE__
 +    apfsNar::Session apfsImport;
 +    // Stage compressed additions privately and check before replacing a repair target.
-+    bool apfsArchive = apfsNar::current() && dumpMethod == FileSerialisationMethod::NixArchive
-+        && (!inMemory || dump.size() >= 16384);
++    bool apfsArchive = apfsNar::current() && dumpMethod == FileSerialisationMethod::NixArchive;
 +#endif
      if (!inMemoryAndDontNeedRestore) {
          /* Drain what we pulled so far, and then keep on pulling */
          StringSource dumpSource{dump};
-@@ -1241,13 +1271,21 @@
+@@ -1241,13 +1270,21 @@
          delTempDir = std::make_unique<AutoDelete>(tempDir);
          tempPath = tempDir / "x";
  
@@ -692,7 +738,7 @@
  
      auto desc = ContentAddressWithReferences::fromParts(
          hashMethod,
-@@ -1275,7 +1313,23 @@
+@@ -1275,7 +1312,23 @@
          /* The path may have been created by another process in the meantime, so check again. */
          if (repair || !isValidPathUncached(dstPath)) {
  
@@ -717,7 +763,7 @@
  
              autoGC();
  
-@@ -1295,7 +1349,10 @@
+@@ -1295,7 +1348,10 @@
                  }
              } else {
                  /* Move the temporary path we restored above. */

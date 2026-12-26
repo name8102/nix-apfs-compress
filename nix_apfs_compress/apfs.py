@@ -101,7 +101,7 @@ def clean_env(work):
 
 
 def run_tool(command, work, lease=None):
-    # A surviving ditto must finish before a new worker can reuse its output.
+    # A surviving encoder must finish before a new worker can reuse its output.
     result = subprocess.run(
         command,
         env=clean_env(work),
@@ -121,8 +121,27 @@ def nar(path, work, lease=None):
     return "sha256:" + digest.decode("ascii")
 
 
-def ditto(src, dst, work, lease=None):
-    run_tool(["/usr/bin/ditto", "--hfsCompression", "--noclone", src, dst], work, lease)
+def encoder():
+    base = Path(__file__).resolve().parents[1]
+    return (base.parent if base.suffix == ".pyz" else base / "dist") / "apfs-pack"
+
+
+def encode(work, policy, lease):
+    if not encoder().is_file():
+        raise Invalid("Missing apfs-pack: use the Nix package or run python3 build.py")
+    data = run_tool(
+        [encoder(), work, str(policy.min_file), str(policy.min_percent)], work, lease
+    )
+    inline, forked = map(int, data.split())
+    return inline, forked
+
+
+def candidate(s):
+    return (
+        not s.st_flags
+        and (0 < s.st_size < 512 or 4096 < s.st_size <= 0x7FF00000)
+        and s.st_blocks * 512 >= s.st_size
+    )
 
 
 @dataclass(frozen=True)
@@ -144,14 +163,12 @@ class Tree:
     eligible: int = 0
 
 
-def scan(path: Path, *, source=False, min_file=4096, system=False):
+def scan(path: Path, *, source=False, min_file=1, system=False):
     tree = Tree({})
     pending = [path]
     while pending:
         p = pending.pop()
         s = p.lstat()
-        if source and s.st_flags & COMPRESSED:
-            raise Skip("already or partially compressed")
         if system:
             from .permissions import validate_member
 
@@ -165,10 +182,10 @@ def scan(path: Path, *, source=False, min_file=4096, system=False):
             if s.st_nlink != 1:
                 raise Skip("hardlink")
             tree.files += 1
-            tree.logical += s.st_size
             tree.allocated += s.st_blocks * 512
             tree.compressed += bool(flags & COMPRESSED)
-            if s.st_size >= min_file and not flags & COMPRESSED:
+            if s.st_size >= min_file and candidate(s):
+                tree.logical += s.st_size
                 tree.eligible += 1
         elif not stat.S_ISLNK(mode) or p == path:
             raise Skip("unsupported file type")
@@ -184,7 +201,7 @@ def scan(path: Path, *, source=False, min_file=4096, system=False):
 
 
 def restore_metadata(original, dst, *, system=False):
-    # clonefile can reset directory times. ditto can reset link times.
+    # Replacing a file in the private clone also changes its parent mtime.
     for name, meta in original.meta.items():
         p = dst / name
         s = p.lstat()
@@ -205,7 +222,7 @@ def restore_metadata(original, dst, *, system=False):
 
 def require_space(work, tree):
     # Reserve room for an uncompressible copy and a margin for filesystem metadata.
-    need = max(tree.allocated, tree.logical) + max(64 << 20, len(tree.meta) * 8192)
+    need = tree.logical + max(64 << 20, len(tree.meta) * 8192)
     if shutil.disk_usage(work).free < need:
         raise OSError(errno.ENOSPC, "insufficient working space")
 

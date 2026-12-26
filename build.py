@@ -1,7 +1,8 @@
-"""Build a deterministic standalone Python zip application with no downloads."""
+"""Build the native encoder and deterministic Python coordinator offline."""
 
 import hashlib
 import os
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -10,6 +11,23 @@ def build():
     root = Path(__file__).resolve().parent
     output = root / "dist/nix-apfs-compress.pyz"
     output.parent.mkdir(exist_ok=True)
+    helper = output.with_name("apfs-pack")
+    subprocess.run(
+        [
+            os.environ.get("CXX", "c++"),
+            "-std=c++20",
+            "-O3",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            root / "native/backfill.cc",
+            "-lcompression",
+            "-o",
+            helper.with_suffix(".tmp"),
+        ],
+        check=True,
+    )
+    os.replace(helper.with_suffix(".tmp"), helper)
     tmp = output.with_suffix(".tmp")
     with tmp.open("wb") as f:
         f.write(b"#!/usr/bin/env python3\n")
