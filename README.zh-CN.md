@@ -1,6 +1,6 @@
 # nix-apfs-compress
 
-[English](README.md) · [测试与限制](docs/benchmarks.md) · [许可与归属](NOTICE.md)
+[English](README.md) · [候选版与安装包校验](docs/release.md) · [测试与限制](docs/benchmarks.md) · [许可与归属](NOTICE.md)
 
 当前主线是 [macOS 上的 Nix 2.35.6 流式压缩](docs/nix35.md)。Nix daemon 接收 NAR 时分块编码，直接写入 APFS 的原生压缩表示。本地构建在注册前处理新输出。两条路径都会回读并校验逻辑内容，已有 Store 路径无需迁移。读取和执行由 macOS 透明解压。
 

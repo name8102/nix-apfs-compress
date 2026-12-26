@@ -44,10 +44,14 @@ Do not use `--cross-uid` without permission: it submits a real system build.
 2. From a clean checkout run the checks above. Verify enable, disable,
    migration and rollback; record hardware, OS, version and performance.
 3. Update [version](pyproject.toml) and [changes](CHANGELOG.md). From the
-   committed tree run `nix develop -c sh native/release.sh`. Verify
-   `(cd dist/release && shasum -a 256 -c SHA256SUMS)`, extract in a fresh
-   directory and test the CLI and source flake. The archive is a development
-   build, not a signed installer. Never include a patched Nix binary in it.
+   committed tree run `nix develop -c sh native/release.sh` after the
+   flake checks have populated the local Nix store. It checks the extracted
+   source flake offline, then builds and re-extracts the CLI for a real APFS
+   round trip. Only distribute the three files in
+   `dist/release/$(git rev-parse HEAD)/` from one build; do not mix machines
+   or revisions. A rerun compares against existing files instead of quietly
+   overwriting them. See [candidate notes](docs/release.md). Never include
+   a patched Nix binary in the standalone archive.
 4. PRs run Darwin checks. Manual workflow dispatch additionally uploads
    short-lived artifacts, not a GitHub Release. Confirm hosted-runner
    results, the private report channel, consent to expose history and the

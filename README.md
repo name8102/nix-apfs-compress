@@ -1,6 +1,6 @@
 # nix-apfs-compress
 
-[中文说明](README.zh-CN.md) · [Measurements](docs/benchmarks.md) · [Safety](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[中文说明](README.zh-CN.md) · [Candidate notes](docs/release.md) · [Measurements](docs/benchmarks.md) · [Safety](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 Write compressed files as Nix imports a NAR on macOS. APFS handles reads and execution; no background recompression service or custom reader is needed. Local builds are compressed **after** the builder exits, before registration. An optional CLI handles existing Store paths and cold development caches.
 

@@ -1,8 +1,9 @@
 # Safety and private reports
 
-The current 0.9 candidate is the only maintained line. Report suspected
-integrity failures privately to the maintainer through the channel used to
-obtain access. Use GitHub's private vulnerability form only if it is enabled.
+The current 0.9 candidate is the only maintained line. During private testing,
+report suspected integrity failures directly to the maintainer through the
+private channel used to obtain access. Do not assume a GitHub issue is a
+private report, even in a private repository.
 Do not open a public issue containing sensitive paths, logs or reproducing data.
 Share the revision, redacted `doctor` output and a disposable reproducer.
 Never include tokens, full launchd environments, Nix configuration or key files.
