@@ -16,6 +16,8 @@ sudo /run/current-system/sw/bin/nix-apfs-compress backfill --path "$store_path"
 sudo /run/current-system/sw/bin/nix-apfs-compress backfill --limit 20
 ```
 
+`preview` 在临时 Store 重新导入普通文件，测量从未压缩状态开始的收益，不是当前包还能释放的空间。实际补压以现有分配块为基准。
+
 不带参数的 `backfill` 扫描全部注册路径，最多并行处理 6 个包。建议先更新和 GC。每个包只创建一份私有克隆，原生工具跳过已压缩文件，逐文件编码一次，按分配块至少节省 10% 才替换克隆里的文件。即使整个包节省不到 10% 也能受益。遇到不支持的硬链接或元数据仍跳过整个路径。协调器检查净收益和元数据，回读比对登记的 NAR 哈希，在锁内原子交换，不修改 Nix 数据库。
 
 恢复日志和进度保存在 `/nix/var/nix/nix-apfs-compress-backfill`。中断后重复命令即可恢复。策略变化后重新检查已处理的包。输出 JSON Lines，节省量按文件分配块计算，不等于容器可用空间增量。退出码 75 表示忙碌待重试，1 表示错误。

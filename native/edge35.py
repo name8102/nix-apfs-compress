@@ -204,7 +204,9 @@ def check(binary, d):
         for _ in range(48):
             out.write(os.urandom(1024 * 1024))
     cmd = build_cmd(
-        "interrupted", f'/bin/mkdir "$out"; /bin/dd if={payload} of="$out/data" bs=65536'
+        "interrupted",
+        f'/bin/mkdir "$out"; /bin/dd if={payload} of="$out/data" bs=65536; '
+        '/bin/dd if=/dev/zero of="$out/zeros" bs=65536 count=8'
     )
     child = sp.Popen(cmd, env=env, stdout=sp.PIPE, stderr=sp.PIPE)
     try:
@@ -236,7 +238,8 @@ def check(binary, d):
     result = Path(run(cmd, env).stdout.decode().strip())
     verify(result)
     assert result == incomplete
-    assert (result / "data").stat().st_flags & stat.UF_COMPRESSED
+    assert not (result / "data").stat().st_flags & stat.UF_COMPRESSED
+    assert (result / "zeros").stat().st_flags & stat.UF_COMPRESSED
     with (result / "data").open("rb") as a, payload.open("rb") as b:
         assert (
             hashlib.file_digest(a, "sha256").digest()
