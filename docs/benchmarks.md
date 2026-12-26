@@ -173,6 +173,51 @@ source, pass `([path], *make_cache(d, [path], compression=...))` to
 `stress35.replay` with width 8, one client and `independent=True`.
 Use a fresh temporary root per run and separate profiling from comparisons.
 
+## Small-file trees
+
+RC4 uses the private restore descriptors to set mode and mtime together
+and check the result. With auto-optimisation on it also records leaf names
+during parsing, skipping early hard links. After verification the optimiser
+visits the remaining names without enumerating directories again. This
+does **not** remove the independent NAR walk. An 8 MiB name budget bounds
+the additional queue; a separate test with 11,000 long names exceeded it
+and verified all 11,000 anchors via the fallback walk.
+
+Use the same recursive source path in both versions. The runner creates an
+uncompressed, locally signed cache, alternates the version order and uses
+a fresh isolated daemon and Store for every sample. Only client import
+time is measured. Stock verification, manifest and index checks are outside
+the interval. To repeat in the development shell, set BASELINE to RC3 and
+SOURCE to a recursive nixpkgs source Store path without references:
+
+```sh
+python3 native/tree35.py "$NIX_APFS_TEST_PACKAGE" "$SOURCE" --baseline "$BASELINE" --rounds 3
+```
+
+The 220,304,744-byte nixpkgs NAR above was imported by one client.
+Medians are elapsed seconds; changes are medians of within-pair ratios.
+
+| Auto-optimise | RC3 | RC4 | Paired change |
+| --- | ---: | ---: | ---: |
+| On, empty index | 38.51 | 30.68 | -22.8% |
+| Off | 20.98 | 16.65 | -24.6% |
+
+The pairs varied considerably: 0.7–32.0% faster with indexing and
+20.6–40.3% faster without. Compare within each pair, not to earlier runs.
+All 12 trials had the same manifest, 56,501 regular files, 6,587 compressed
+files and 137,252,836 encoded bytes. Both indexed versions created 56,154
+anchors. RC4 visited 56,504 leaves (including symlinks) without another
+directory walk. Median sampled worker peak with indexing grew from 39.13
+to 41.74 MiB. This trades memory for less metadata work, not for a change
+in compression ratio.
+
+In a separate repeat-import check (`native/links35.py`, four alternating
+pairs, two repeats per pair), all 1,280 files per repeat shared the
+original inodes. Post-verification hash lookups for those files fell from
+1,280 to zero. The median paired time reduction was 5.7%, with two slower
+repeats out of eight. Writing the first copy, reading the NAR back and
+linking the files still cost time.
+
 ## Path through the system
 
 1. The [restore adapter](../native/nix35-restore.hh) preserves Nix's NAR parser,

@@ -7,6 +7,7 @@
 #include "nix/util/archive.hh"
 #include "nix/util/source-path.hh"
 #include <stdio.h>
+#include <sys/attr.h>
 #include "nix/util/hash.hh"
 
 namespace nix::apfsNar {
@@ -43,11 +44,42 @@ struct File final : CreateRegularFileSink
     }
 };
 
+// The fd still names our exclusive, private object. Combine mode and
+// timestamp in one metadata update, then validate the resulting inode.
+// Any unsupported case keeps Nix's full canonicalisation pass.
+inline struct stat finishMetadata(int fd, bool directory, bool executable, bool root = false)
+{
+    auto & ready = current()->metadataReady;
+    // Darwin requires a writable directory for a cross-parent rename.
+    // Only the root moves. Seal it at its final name or before repair swap.
+    const uint32_t mode = root ? 0700 : (directory || executable ? 0555 : 0444);
+    if (ready) {
+        struct attrlist attrs{};
+        attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
+        attrs.commonattr = ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK;
+        struct { struct timespec modified; uint32_t access; } values{{1, 0}, mode};
+        if (::fsetattrlist(fd, &attrs, &values, sizeof(values), 0)) ready = false;
+    }
+    struct stat st{};
+    check(::fstat(fd, &st), "stat restored APFS object");
+    if (ready) {
+        if (directory ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode) || st.st_nlink != 1)
+            throw Error("unexpected APFS staging inode");
+        const auto flags = preserve(st) ? UF_COMPRESSED : 0U;
+        if (st.st_flags != flags || st.st_uid != ::geteuid()
+            || (st.st_mode & 07777) != mode || st.st_mtime != 1 || st.st_mtimespec.tv_nsec)
+            ready = false;
+    }
+    return st;
+}
+
 struct Tree final : FileSystemObjectSink
 {
     FileSystemObjectSink & sink;
     ~Tree() override;
-    explicit Tree(FileSystemObjectSink & sink) : sink(sink) {}
+    std::string prefix;
+    explicit Tree(FileSystemObjectSink & sink, std::string prefix = {})
+        : sink(sink), prefix(std::move(prefix)) {}
 
     void createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func) override
     {
@@ -55,24 +87,54 @@ struct Tree final : FileSystemObjectSink
             File file(plain);
             func(file);
             file.key.finish();
+            // A successful early link already names a canonical anchor.
+            // Never flush or change metadata on its discarded placeholder.
             if ((file.small || (file.writer && file.writer->buffered()))
-                && file.key.linkInto(sink, path)) return;
+                && !prefix.starts_with("Contents/") && file.key.linkInto(sink, path)) return;
             if (file.writer) file.writer->finish();
             if (file.small) plain(*file.small);
-            file.key.remember(file.fd);
+            if (current()->metadataReady || file.key.hash) {
+                // RestoreSink normally flushes after this callback. A later
+                // buffered write would invalidate the canonical timestamp.
+                dynamic_cast<FdSink &>(plain).flush();
+                file.key.remember(finishMetadata(file.fd, false, file.key.executable));
+            }
+            if (current()->links) current()->links->enqueue(prefix, path);
         });
     }
-    void createDirectory(const CanonPath & path) override { sink.createDirectory(path); }
+    void createDirectory(const CanonPath & path) override
+    {
+        current()->metadataReady = false;
+        sink.createDirectory(path);
+    }
     void createDirectory(const CanonPath & path, DirectoryCreatedCallback func) override
     {
         sink.createDirectory(path, [&](FileSystemObjectSink & child, const CanonPath & rel) {
-            Tree tree(child);
+            std::string next;
+            if (current()->links && current()->links->queued && !path.isRoot())
+                next = prefix + std::string(path.rel()) + "/";
+            Tree tree(child, std::move(next));
             func(tree, rel);
+            // Child creation changes the directory mtime, so finish last.
+            if (current()->metadataReady) {
+                auto & dst = dynamic_cast<RestoreSink &>(child);
+                finishMetadata(dst.dirFd.get(), true, true, path.isRoot());
+            }
         });
     }
     void createSymlink(const CanonPath & path, const std::string & target) override
     {
         sink.createSymlink(path, target);
+        if (current()->links) current()->links->enqueue(prefix, path);
+        if (!current()->metadataReady) return;
+        auto & dst = dynamic_cast<RestoreSink &>(sink);
+        struct stat st{};
+        const struct timespec times[2] = {{0, UTIME_OMIT}, {1, 0}};
+        if (path.isRoot() || !path.parent()->isRoot() || !dst.dirFd
+            || ::utimensat(dst.dirFd.get(), path.rel_c_str(), times, AT_SYMLINK_NOFOLLOW)
+            || ::fstatat(dst.dirFd.get(), path.rel_c_str(), &st, AT_SYMLINK_NOFOLLOW)
+            || !S_ISLNK(st.st_mode) || st.st_flags || st.st_uid != ::geteuid() || st.st_mtime != 1)
+            current()->metadataReady = false;
     }
 };
 
@@ -81,6 +143,13 @@ inline void restore(const std::filesystem::path & path, Source & source, bool sy
     RestoreSink sink{sync};
     sink.dstPath = path;
     Tree tree(sink);
+    struct statfs fs{};
+    current()->apfsStage = !::statfs(path.parent_path().c_str(), &fs)
+        && !std::strcmp(fs.f_fstypename, "apfs");
+#if !NIX_SUPPORT_ACL
+    current()->metadataReady = current()->apfsStage;
+    if (current()->links) current()->links->queued = current()->metadataReady;
+#endif
     WallTimer timer(current()->timing ? &current()->restoreNs : nullptr);
     parseDump(tree, source);
     current()->encoding = false;
@@ -100,7 +169,7 @@ inline bool swapRepair(const std::filesystem::path & stage, const std::filesyste
     check(::lstat(stage.c_str(), &fresh), "stat APFS repair stage");
     // Missing or structurally invalid targets need Nix's ordinary replacement.
     if ((prior.st_mode & S_IFMT) != (fresh.st_mode & S_IFMT)) return false;
-    canonicalisePathMetaData(stage, options);
+    if (!current()->metadataReady) canonicalisePathMetaData(stage, options);
     if (!S_ISDIR(prior.st_mode)) {
         check(::renamex_np(stage.c_str(), target.c_str(), RENAME_SWAP), "swapping APFS file repair");
         return true;

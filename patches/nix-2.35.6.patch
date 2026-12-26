@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/libstore/apfs-nar.hh
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,342 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "nix/util/error.hh"
@@ -57,6 +57,8 @@
 +        return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 +    }
 +    bool encoding = true;
++    // Only a private RestoreSink tree has one known volume and no builder-owned files.
++    bool apfsStage = false, metadataReady = false;
 +
 +    Session() : previous(current())
 +    {
@@ -79,12 +81,10 @@
 +    }
 +};
 +
-+inline bool preserve(const char *path)
++inline bool preserve(const struct stat & st)
 +{
 +    auto *s = current();
 +    if (!s || s->written.empty()) return false;
-+    struct stat st{};
-+    check(::lstat(path, &st), "stat restored file");
 +    if (!S_ISREG(st.st_mode) || !s->written.count({st.st_dev, st.st_ino})) return false;
 +    if (st.st_flags != UF_COMPRESSED || st.st_nlink != 1)
 +        throw Error("unexpected flags/links on APFS NAR output");
@@ -200,9 +200,11 @@
 +        // Choose the representation before consuming any bytes. Even a worst
 +        // case 2x expansion must fit the type-12 32-bit offset table.
 +        if (!s || !s->encoding || !accepts(size)) return {};
-+        struct statfs fs{};
-+        check(::fstatfs(fd,&fs), "APFS NAR volume");
-+        if (std::strcmp(fs.f_fstypename,"apfs")) return {};
++        if (!s->apfsStage) {
++            struct statfs fs{};
++            check(::fstatfs(fd,&fs), "APFS NAR volume");
++            if (std::strcmp(fs.f_fstypename,"apfs")) return {};
++        }
 +        return std::make_unique<Writer>(fd,*s,size);
 +    }
 +
@@ -343,7 +345,7 @@
 +#endif
 --- /dev/null
 +++ b/src/libstore/apfs-restore.hh
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,249 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "apfs-links.hh"
@@ -353,6 +355,7 @@
 +#include "nix/util/archive.hh"
 +#include "nix/util/source-path.hh"
 +#include <stdio.h>
++#include <sys/attr.h>
 +#include "nix/util/hash.hh"
 +
 +namespace nix::apfsNar {
@@ -389,11 +392,42 @@
 +    }
 +};
 +
++// The fd still names our exclusive, private object. Combine mode and
++// timestamp in one metadata update, then validate the resulting inode.
++// Any unsupported case keeps Nix's full canonicalisation pass.
++inline struct stat finishMetadata(int fd, bool directory, bool executable, bool root = false)
++{
++    auto & ready = current()->metadataReady;
++    // Darwin requires a writable directory for a cross-parent rename.
++    // Only the root moves. Seal it at its final name or before repair swap.
++    const uint32_t mode = root ? 0700 : (directory || executable ? 0555 : 0444);
++    if (ready) {
++        struct attrlist attrs{};
++        attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
++        attrs.commonattr = ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK;
++        struct { struct timespec modified; uint32_t access; } values{{1, 0}, mode};
++        if (::fsetattrlist(fd, &attrs, &values, sizeof(values), 0)) ready = false;
++    }
++    struct stat st{};
++    check(::fstat(fd, &st), "stat restored APFS object");
++    if (ready) {
++        if (directory ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode) || st.st_nlink != 1)
++            throw Error("unexpected APFS staging inode");
++        const auto flags = preserve(st) ? UF_COMPRESSED : 0U;
++        if (st.st_flags != flags || st.st_uid != ::geteuid()
++            || (st.st_mode & 07777) != mode || st.st_mtime != 1 || st.st_mtimespec.tv_nsec)
++            ready = false;
++    }
++    return st;
++}
++
 +struct Tree final : FileSystemObjectSink
 +{
 +    FileSystemObjectSink & sink;
 +    ~Tree() override;
-+    explicit Tree(FileSystemObjectSink & sink) : sink(sink) {}
++    std::string prefix;
++    explicit Tree(FileSystemObjectSink & sink, std::string prefix = {})
++        : sink(sink), prefix(std::move(prefix)) {}
 +
 +    void createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func) override
 +    {
@@ -401,24 +435,54 @@
 +            File file(plain);
 +            func(file);
 +            file.key.finish();
++            // A successful early link already names a canonical anchor.
++            // Never flush or change metadata on its discarded placeholder.
 +            if ((file.small || (file.writer && file.writer->buffered()))
-+                && file.key.linkInto(sink, path)) return;
++                && !prefix.starts_with("Contents/") && file.key.linkInto(sink, path)) return;
 +            if (file.writer) file.writer->finish();
 +            if (file.small) plain(*file.small);
-+            file.key.remember(file.fd);
++            if (current()->metadataReady || file.key.hash) {
++                // RestoreSink normally flushes after this callback. A later
++                // buffered write would invalidate the canonical timestamp.
++                dynamic_cast<FdSink &>(plain).flush();
++                file.key.remember(finishMetadata(file.fd, false, file.key.executable));
++            }
++            if (current()->links) current()->links->enqueue(prefix, path);
 +        });
 +    }
-+    void createDirectory(const CanonPath & path) override { sink.createDirectory(path); }
++    void createDirectory(const CanonPath & path) override
++    {
++        current()->metadataReady = false;
++        sink.createDirectory(path);
++    }
 +    void createDirectory(const CanonPath & path, DirectoryCreatedCallback func) override
 +    {
 +        sink.createDirectory(path, [&](FileSystemObjectSink & child, const CanonPath & rel) {
-+            Tree tree(child);
++            std::string next;
++            if (current()->links && current()->links->queued && !path.isRoot())
++                next = prefix + std::string(path.rel()) + "/";
++            Tree tree(child, std::move(next));
 +            func(tree, rel);
++            // Child creation changes the directory mtime, so finish last.
++            if (current()->metadataReady) {
++                auto & dst = dynamic_cast<RestoreSink &>(child);
++                finishMetadata(dst.dirFd.get(), true, true, path.isRoot());
++            }
 +        });
 +    }
 +    void createSymlink(const CanonPath & path, const std::string & target) override
 +    {
 +        sink.createSymlink(path, target);
++        if (current()->links) current()->links->enqueue(prefix, path);
++        if (!current()->metadataReady) return;
++        auto & dst = dynamic_cast<RestoreSink &>(sink);
++        struct stat st{};
++        const struct timespec times[2] = {{0, UTIME_OMIT}, {1, 0}};
++        if (path.isRoot() || !path.parent()->isRoot() || !dst.dirFd
++            || ::utimensat(dst.dirFd.get(), path.rel_c_str(), times, AT_SYMLINK_NOFOLLOW)
++            || ::fstatat(dst.dirFd.get(), path.rel_c_str(), &st, AT_SYMLINK_NOFOLLOW)
++            || !S_ISLNK(st.st_mode) || st.st_flags || st.st_uid != ::geteuid() || st.st_mtime != 1)
++            current()->metadataReady = false;
 +    }
 +};
 +
@@ -427,6 +491,13 @@
 +    RestoreSink sink{sync};
 +    sink.dstPath = path;
 +    Tree tree(sink);
++    struct statfs fs{};
++    current()->apfsStage = !::statfs(path.parent_path().c_str(), &fs)
++        && !std::strcmp(fs.f_fstypename, "apfs");
++#if !NIX_SUPPORT_ACL
++    current()->metadataReady = current()->apfsStage;
++    if (current()->links) current()->links->queued = current()->metadataReady;
++#endif
 +    WallTimer timer(current()->timing ? &current()->restoreNs : nullptr);
 +    parseDump(tree, source);
 +    current()->encoding = false;
@@ -446,7 +517,7 @@
 +    check(::lstat(stage.c_str(), &fresh), "stat APFS repair stage");
 +    // Missing or structurally invalid targets need Nix's ordinary replacement.
 +    if ((prior.st_mode & S_IFMT) != (fresh.st_mode & S_IFMT)) return false;
-+    canonicalisePathMetaData(stage, options);
++    if (!current()->metadataReady) canonicalisePathMetaData(stage, options);
 +    if (!S_ISDIR(prior.st_mode)) {
 +        check(::renamex_np(stage.c_str(), target.c_str(), RENAME_SWAP), "swapping APFS file repair");
 +        return true;
@@ -771,7 +842,7 @@
 +}
 --- /dev/null
 +++ b/src/libstore/apfs-links.hh
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,174 @@
 +#pragma once
 +#ifdef __APPLE__
 +#include "apfs-nar.hh"
@@ -791,6 +862,43 @@
 +    const std::filesystem::path & directory;
 +    bool verified = false;
 +    size_t hits = 0, linked = 0;
++
++    // Only leaves needing optimisation, relative to the eventual Store root.
++    // Never create .links entries until both content checks have succeeded.
++    bool queued = false;
++    std::string leaves;
++
++    void enqueue(std::string_view prefix, const CanonPath & name)
++    {
++        if (!queued) return;
++        // NAR names have no NUL, slash, "." or "..". Bound extra memory
++        // for deeply nested inputs and fall back to the upstream walk.
++        if (name.isRoot() || !name.parent()->isRoot()
++            || leaves.size() + prefix.size() + name.rel().size() + 1 > 8 * 1024 * 1024) {
++            queued = false;
++            leaves.clear();
++            return;
++        }
++        leaves.append(prefix).append(name.rel()).push_back('\0');
++    }
++
++    template<class Visit>
++    static bool visitLeaves(const std::filesystem::path & root, Visit visit)
++    {
++        auto * index = current() ? current()->links : nullptr;
++        if (!index || !index->verified || !index->queued || !current()->metadataReady) return false;
++        auto & names = index->leaves;
++        size_t count = 0;
++        for (size_t pos = 0; pos < names.size();) {
++            const char * name = names.c_str() + pos;
++            visit(root / name);
++            pos += std::strlen(name) + 1;
++            ++count;
++        }
++        if (std::getenv("NIX_APFS_NAR_STATS"))
++            std::fprintf(stderr, "APFS_LEAVES visited=%zu early=%zu\n", count, index->linked);
++        return true;
++    }
 +
 +    LinkIndex(const std::filesystem::path & dir, bool enabled) : directory(dir)
 +    {
@@ -859,13 +967,6 @@
 +        if (hash)
 +            current()->links->files.insert_or_assign({st.st_dev, st.st_ino},
 +                LinkIndex::Entry{size, executable, *hash});
-+    }
-+    void remember(int fd)
-+    {
-+        if (!hash) return;
-+        struct stat st{};
-+        check(::fstat(fd, &st), "stat APFS file key");
-+        remember(st);
 +    }
 +
 +    std::filesystem::path anchor() const
@@ -963,7 +1064,7 @@
 +    // Do not clear UF_COMPRESSED on regular files: APFS may otherwise
 +    // expose the empty data fork of an existing compressed clone.
 +    const auto keep = S_ISREG(st.st_mode) ? st.st_flags & UF_COMPRESSED : 0U;
-+    if (!apfsNar::preserve(path.c_str()) && st.st_flags != keep && lchflags(path.c_str(), keep)) {
++    if (!apfsNar::preserve(st) && st.st_flags != keep && lchflags(path.c_str(), keep)) {
 +        if (errno != ENOTSUP)
 +            throw SysError("clearing flags of path %1%", PathFmt(path));
 +    }
@@ -1056,7 +1157,21 @@
  
                  /* Clean up the staging directory. */
                  delTempDir.deletePath();
-@@ -1232,6 +1264,12 @@
+@@ -1146,7 +1178,12 @@
+ 
+                 autoGC();
+ 
+-                canonicalisePathMetaData(realPath, {NIX_WHEN_SUPPORT_ACLS(config->getLocalSettings().ignoredAcls)});
++#ifdef __APPLE__
++                if (apfsImport.metadataReady)
++                    canonicaliseTimestampAndPermissions(realPath);
++                else
++#endif
++                    canonicalisePathMetaData(realPath, {NIX_WHEN_SUPPORT_ACLS(config->getLocalSettings().ignoredAcls)});
+ 
+                 optimisePath(realPath, repair); // FIXME: combine with hashPath()
+ 
+@@ -1232,6 +1269,12 @@
         wrong sort, and we need to rehash. */
      bool inMemoryAndDontNeedRestore = inMemory && methodsMatch;
  
@@ -1069,7 +1184,7 @@
      if (!inMemoryAndDontNeedRestore) {
          /* Drain what we pulled so far, and then keep on pulling */
          StringSource dumpSource{dump};
-@@ -1241,13 +1279,21 @@
+@@ -1241,13 +1284,21 @@
          delTempDir = std::make_unique<AutoDelete>(tempDir);
          tempPath = tempDir / "x";
  
@@ -1092,7 +1207,7 @@
  
      auto desc = ContentAddressWithReferences::fromParts(
          hashMethod,
-@@ -1275,7 +1321,23 @@
+@@ -1275,7 +1326,23 @@
          /* The path may have been created by another process in the meantime, so check again. */
          if (repair || !isValidPathUncached(dstPath)) {
  
@@ -1117,7 +1232,7 @@
  
              autoGC();
  
-@@ -1295,7 +1357,10 @@
+@@ -1295,7 +1362,10 @@
                  }
              } else {
                  /* Move the temporary path we restored above. */
@@ -1129,6 +1244,20 @@
              }
  
              /* For computing the nar hash. In recursive SHA-256 mode, this
+@@ -1307,7 +1377,12 @@
+                 narHash = narSink.finish();
+             }
+ 
+-            canonicalisePathMetaData(
++#ifdef __APPLE__
++            if (apfsImport.metadataReady)
++                canonicaliseTimestampAndPermissions(realPath);
++            else
++#endif
++                canonicalisePathMetaData(
+                 realPath, {NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)}); // FIXME: merge into restorePath
+ 
+             optimisePath(realPath, repair);
 --- a/src/libstore/unix/build/derivation-builder.cc
 +++ b/src/libstore/unix/build/derivation-builder.cc
 @@ -63,6 +63,7 @@
@@ -1187,7 +1316,18 @@
  
  namespace nix {
  
-@@ -157,7 +159,12 @@
+@@ -112,7 +114,9 @@
+        See https://github.com/NixOS/nix/issues/1443 and
+        https://github.com/NixOS/nix/pull/2230 for more discussion. */
+ 
+-    if (std::regex_search(path.string(), std::regex("\\.app/Contents/.+$"))) {
++    static const std::regex appContents("\\.app/Contents/.+$");
++    if (path.native().find(".app/Contents/") != std::string::npos
++        && std::regex_search(path.native(), appContents)) {
+         debug("%s is not allowed to be linked in macOS", PathFmt(path));
+         return;
+     }
+@@ -157,12 +161,27 @@
         Also note that if `path' is a symlink, then we're hashing the
         contents of the symlink (i.e. the result of readlink()), not
         the contents of the target (which may not even exist). */
@@ -1201,7 +1341,22 @@
      debug("%s has hash '%s'", PathFmt(path), hash.to_string(HashFormat::Nix32, true));
  
      /* Check if this is a known hash. */
-@@ -241,7 +248,9 @@
+     std::filesystem::path linkPath = std::filesystem::path{linksDir} / hash.to_string(HashFormat::Nix32, false);
+ 
++#ifdef __APPLE__
++    // A verified new file normally has no anchor. Try creating it once;
++    // existing anchors, repair and races retain upstream handling.
++    if (!repair && apfsNar::current() && apfsNar::current()->metadataReady
++        && apfsNar::current()->links && apfsNar::current()->links->verified
++        && S_ISREG(st.st_mode) && !::link(path.c_str(), linkPath.c_str())) {
++        inodeHash.insert(st.st_ino);
++        return;
++    }
++#endif
+     /* Maybe delete the link, if it has been corrupted. */
+     if (pathExists(linkPath)) {
+         auto stLink = lstat(linkPath);
+@@ -241,7 +260,9 @@
  
      try {
          std::filesystem::create_hard_link(linkPath, tempLink);
@@ -1212,3 +1367,19 @@
      } catch (std::filesystem::filesystem_error & e) {
          if (e.code() == std::errc::too_many_links) {
              /* Too many links to the same file (>= 32000 on most file
+@@ -333,8 +354,14 @@
+     OptimiseStats stats;
+     InodeHash inodeHash;
+ 
+-    if (config->getLocalSettings().autoOptimiseStore)
++    if (config->getLocalSettings().autoOptimiseStore) {
++#ifdef __APPLE__
++        if (!repair && apfsNar::LinkIndex::visitLeaves(path, [&](const auto & leaf) {
++            optimisePath_(nullptr, stats, leaf, inodeHash, repair);
++        })) return;
++#endif
+         optimisePath_(nullptr, stats, path, inodeHash, repair);
++    }
+ }
+ 
+ } // namespace nix

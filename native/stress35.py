@@ -66,11 +66,13 @@ def timings(log, reports):
     )
 
 
-def replay(binary, d, args, width, n, independent=False, *, timing=False):
+def replay(binary, d, args, width, n, independent=False, *, timing=False, optimise=False):
     paths, cache, public, records = args
     base = initialize(d, public)
     env = dict(base, NIX_APFS_NAR="1" if width else "0", NIX_APFS_NAR_WIDTH=str(width or 1))
     env["NIX_APFS_NAR_STATS"] = "1"
+    if optimise:
+        env["NIX_CONFIG"] += "\nauto-optimise-store = true\n"
     if timing:
         env["NIX_APFS_NAR_TIMING"] = "1"
     with daemon(binary if width else STOCK, d, env, report_pid=True) as (client, pid):
@@ -128,6 +130,11 @@ def replay(binary, d, args, width, n, independent=False, *, timing=False):
     result = validate(d, base, records, tools=not independent)
     log = (d / "daemon.log").read_bytes()
     stats = re.findall(rb"APFS_NAR files=(\d+) logical=(\d+)", log)
+    if optimise:
+        result["anchors"] = sum(1 for _ in (d / "nix/store/.links").iterdir())
+        leaves = re.findall(rb"APFS_LEAVES visited=(\d+) early=(\d+)", log)
+        result["visited"] = sum(int(n) for n, _ in leaves) if leaves else None
+        result["early"] = sum(int(n) for _, n in leaves) if leaves else None
     if timing:
         result["timing"] = timings(log, len(stats))
         if independent:

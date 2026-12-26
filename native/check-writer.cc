@@ -36,7 +36,9 @@ static void exercise(size_t n, std::mt19937 &rng, bool random)
     const bool buffered = writer->buffered();
     const bool encoded = writer->finish();
     assert(encoded == (!random || !buffered));
-    assert(preserve(name) == encoded);
+    struct stat restored{};
+    assert(!::lstat(name, &restored));
+    assert(preserve(restored) == encoded);
     if (encoded) {
         assert(session.logical == n && session.blocks == (n + 65535) / 65536);
         assert(session.index == 16 + 4 * (session.blocks + 1));

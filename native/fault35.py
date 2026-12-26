@@ -80,10 +80,12 @@ def addresses(pkg, work):
     bad = work / "bad"
     env = initialize(bad, public)
     env["NIX_APFS_NAR"] = "1"
+    env["NIX_CONFIG"] += "\nauto-optimise-store = true\n"
     for path in paths:
         result = run([*cmd, path], env, expect=False)
         assert result.returncode and b"ca hash mismatch" in result.stderr, result.stderr
         assert not (bad / path.relative_to("/")).exists() and not registered(bad)
+        assert not list((bad / "nix/store/.links").glob("*"))
     print("flat and recursive readback shared; wrong CA rejected independently", flush=True)
 
 

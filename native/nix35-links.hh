@@ -18,6 +18,43 @@ struct LinkIndex {
     bool verified = false;
     size_t hits = 0, linked = 0;
 
+    // Only leaves needing optimisation, relative to the eventual Store root.
+    // Never create .links entries until both content checks have succeeded.
+    bool queued = false;
+    std::string leaves;
+
+    void enqueue(std::string_view prefix, const CanonPath & name)
+    {
+        if (!queued) return;
+        // NAR names have no NUL, slash, "." or "..". Bound extra memory
+        // for deeply nested inputs and fall back to the upstream walk.
+        if (name.isRoot() || !name.parent()->isRoot()
+            || leaves.size() + prefix.size() + name.rel().size() + 1 > 8 * 1024 * 1024) {
+            queued = false;
+            leaves.clear();
+            return;
+        }
+        leaves.append(prefix).append(name.rel()).push_back('\0');
+    }
+
+    template<class Visit>
+    static bool visitLeaves(const std::filesystem::path & root, Visit visit)
+    {
+        auto * index = current() ? current()->links : nullptr;
+        if (!index || !index->verified || !index->queued || !current()->metadataReady) return false;
+        auto & names = index->leaves;
+        size_t count = 0;
+        for (size_t pos = 0; pos < names.size();) {
+            const char * name = names.c_str() + pos;
+            visit(root / name);
+            pos += std::strlen(name) + 1;
+            ++count;
+        }
+        if (std::getenv("NIX_APFS_NAR_STATS"))
+            std::fprintf(stderr, "APFS_LEAVES visited=%zu early=%zu\n", count, index->linked);
+        return true;
+    }
+
     LinkIndex(const std::filesystem::path & dir, bool enabled) : directory(dir)
     {
         if (enabled && current()) current()->links = this;
@@ -85,13 +122,6 @@ struct FileKey {
         if (hash)
             current()->links->files.insert_or_assign({st.st_dev, st.st_ino},
                 LinkIndex::Entry{size, executable, *hash});
-    }
-    void remember(int fd)
-    {
-        if (!hash) return;
-        struct stat st{};
-        check(::fstat(fd, &st), "stat APFS file key");
-        remember(st);
     }
 
     std::filesystem::path anchor() const

@@ -68,7 +68,7 @@ edit(
     // Do not clear UF_COMPRESSED on regular files: APFS may otherwise
     // expose the empty data fork of an existing compressed clone.
     const auto keep = S_ISREG(st.st_mode) ? st.st_flags & UF_COMPRESSED : 0U;
-    if (!apfsNar::preserve(path.c_str()) && st.st_flags != keep && lchflags(path.c_str(), keep)) {
+    if (!apfsNar::preserve(st) && st.st_flags != keep && lchflags(path.c_str(), keep)) {
         if (errno != ENOTSUP)
             throw SysError("clearing flags of path %1%", PathFmt(path));
     }
@@ -203,6 +203,26 @@ apfsNar::Session *& apfsNar::current()
 #endif
                     moveFile(tempPath, realPath);""",
     ),
+    *[
+        (
+            call,
+            "#ifdef __APPLE__\n"
+            + indent + "if (apfsImport.metadataReady)\n"
+            + indent + "    canonicaliseTimestampAndPermissions(realPath);\n"
+            + indent + "else\n#endif\n    " + call,
+        )
+        for indent, call in [
+            (
+                " " * 16,
+                "                canonicalisePathMetaData(realPath, {NIX_WHEN_SUPPORT_ACLS(config->getLocalSettings().ignoredAcls)});",
+            ),
+            (
+                " " * 12,
+                """            canonicalisePathMetaData(
+                realPath, {NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)}); // FIXME: merge into restorePath""",
+            ),
+        ]
+    ],
     (
         "    auto [dumpHash, size] = hashSink->finish();",
         """    auto [dumpHash, size] = hashSink->finish();
@@ -255,6 +275,38 @@ hash_file = "hashPath(makeFSSourceAccessor(path), FileSerialisationMethod::NixAr
 edit(
     "optimise-store.cc",
     ("namespace nix {", '#include "apfs-links.hh"\n\nnamespace nix {'),
+    (
+        r'    if (std::regex_search(path.string(), std::regex("\\.app/Contents/.+$"))) {',
+        r'''    static const std::regex appContents("\\.app/Contents/.+$");
+    if (path.native().find(".app/Contents/") != std::string::npos
+        && std::regex_search(path.native(), appContents)) {''',
+    ),
+    (
+        "    /* Maybe delete the link, if it has been corrupted. */",
+        """#ifdef __APPLE__
+    // A verified new file normally has no anchor. Try creating it once;
+    // existing anchors, repair and races retain upstream handling.
+    if (!repair && apfsNar::current() && apfsNar::current()->metadataReady
+        && apfsNar::current()->links && apfsNar::current()->links->verified
+        && S_ISREG(st.st_mode) && !::link(path.c_str(), linkPath.c_str())) {
+        inodeHash.insert(st.st_ino);
+        return;
+    }
+#endif
+    /* Maybe delete the link, if it has been corrupted. */""",
+    ),
+    (
+        """    if (config->getLocalSettings().autoOptimiseStore)
+        optimisePath_(nullptr, stats, path, inodeHash, repair);""",
+        """    if (config->getLocalSettings().autoOptimiseStore) {
+#ifdef __APPLE__
+        if (!repair && apfsNar::LinkIndex::visitLeaves(path, [&](const auto & leaf) {
+            optimisePath_(nullptr, stats, leaf, inodeHash, repair);
+        })) return;
+#endif
+        optimisePath_(nullptr, stats, path, inodeHash, repair);
+    }""",
+    ),
     (
         """        std::filesystem::create_hard_link(linkPath, tempLink);
         inodeHash.insert(st.st_ino);""",

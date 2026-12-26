@@ -213,7 +213,9 @@ def check(binary, d):
     a, b = [run([cli, "--add", source], auto) for source in (first, second)]
     one, two = [Path(r.stdout.decode().strip()) for r in (a, b)]
     assert b"APFS_LINKS reused=6 linked=0" in a.stderr, a.stderr[-800:]
-    assert b"APFS_LINKS reused=7 linked=5" in b.stderr, b.stderr[-800:]
+    assert b"APFS_LINKS reused=2 linked=5" in b.stderr, b.stderr[-800:]
+    assert b"APFS_LEAVES visited=6 early=0" in a.stderr, a.stderr[-800:]
+    assert b"APFS_LEAVES visited=2 early=5" in b.stderr, b.stderr[-800:]
     # Compare against the stock single-file NAR hashes, not just our own keys.
     for f in second.iterdir():
         digest = run([STOCK / "bin/nix-hash", "--type", "sha256", "--base32", f], env)
@@ -244,6 +246,41 @@ def check(binary, d):
     for name in ("a", "b"):
         assert (tree / "lib" / name).samefile(one / "inline")
     assert not (tree / "test.app/Contents/data").samefile(one / "inline")
+
+    # Finish child directories after their last entry and flush short plain
+    # writes before setting timestamps. Do not follow symlinks out of staging.
+    outside = d / "untouched"
+    outside.write_bytes(b"not a Store file")
+    os.utime(outside, (1234, 1234))
+    meta = d / "metadata"
+    leaf = meta / "a/b"
+    (leaf / "empty").mkdir(parents=True)
+    (leaf / "zero").touch()
+    (leaf / "short").write_bytes(b"m" * 1234)
+    (leaf / "program").write_bytes(b"#! /bin/sh\n" * 800)
+    (leaf / "program").chmod(0o755)
+    (leaf / "reference").symlink_to(outside)
+    (leaf / "broken").symlink_to("missing")
+    (leaf / "again").write_bytes((first / "inline").read_bytes())
+    for i, config in enumerate((env, auto)):
+        meta = meta.rename(d / f"metadata-{i}")
+        result = run([cli, "--add", meta], config)
+        output = Path(result.stdout.decode().strip())
+        verify(output)
+        if i:
+            assert b"APFS_LEAVES visited=5 early=1" in result.stderr, result.stderr[-800:]
+            assert (output / "a/b/again").samefile(one / "inline")
+        for node in (output, *output.rglob("*")):
+            st = node.lstat()
+            assert st.st_mtime_ns == 10**9 and st.st_uid == os.geteuid(), node
+            if not stat.S_ISLNK(st.st_mode):
+                executable = stat.S_ISDIR(st.st_mode) or node.name == "program"
+                assert stat.S_IMODE(st.st_mode) == (0o555 if executable else 0o444), node
+        assert outside.stat().st_mtime == 1234 and outside.read_bytes() == b"not a Store file"
+    print(
+        "canonical nested metadata with and without indexing, symlink targets intact",
+        flush=True,
+    )
 
     # Substitute a wrong, same-length anchor in this private store, without
     # ever writing to a live inode. No new path may be published.

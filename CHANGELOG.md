@@ -1,5 +1,13 @@
 # Changes
 
+## 0.9.0rc4 — private candidate
+
+- Finalize private APFS files and directories on their open descriptors.
+  Fall back to upstream canonicalization if metadata cannot be confirmed.
+- Reuse the restore order for automatic deduplication after verification.
+  Skip early links, bound the pending names and retain normal handling for
+  repairs, builds and explicit optimization. See [tree measurements](docs/benchmarks.md#small-file-trees).
+
 ## 0.9.0rc3 — private candidate
 
 - Read compressed staging files once for both NAR and recursive or flat

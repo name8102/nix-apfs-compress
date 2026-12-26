@@ -53,6 +53,8 @@ struct Session {
         return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
     }
     bool encoding = true;
+    // Only a private RestoreSink tree has one known volume and no builder-owned files.
+    bool apfsStage = false, metadataReady = false;
 
     Session() : previous(current())
     {
@@ -75,12 +77,10 @@ struct Session {
     }
 };
 
-inline bool preserve(const char *path)
+inline bool preserve(const struct stat & st)
 {
     auto *s = current();
     if (!s || s->written.empty()) return false;
-    struct stat st{};
-    check(::lstat(path, &st), "stat restored file");
     if (!S_ISREG(st.st_mode) || !s->written.count({st.st_dev, st.st_ino})) return false;
     if (st.st_flags != UF_COMPRESSED || st.st_nlink != 1)
         throw std::runtime_error("unexpected flags/links on APFS NAR output");
@@ -196,9 +196,11 @@ public:
         // Choose the representation before consuming any bytes. Even a worst
         // case 2x expansion must fit the type-12 32-bit offset table.
         if (!s || !s->encoding || !accepts(size)) return {};
-        struct statfs fs{};
-        check(::fstatfs(fd,&fs), "APFS NAR volume");
-        if (std::strcmp(fs.f_fstypename,"apfs")) return {};
+        if (!s->apfsStage) {
+            struct statfs fs{};
+            check(::fstatfs(fd,&fs), "APFS NAR volume");
+            if (std::strcmp(fs.f_fstypename,"apfs")) return {};
+        }
         return std::make_unique<Writer>(fd,*s,size);
     }
 
