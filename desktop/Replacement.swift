@@ -3,6 +3,8 @@ import Foundation
 // Journal entries are hints for the owner after interruption, never authority
 // to rename or delete anything. Neither side is automatically "cleaned up".
 struct Replacement: Codable {
+    struct AppManagementDenied: Error {}
+
     let source: String
     let backup: String
     let originalID: UInt64
@@ -40,7 +42,10 @@ struct Replacement: Codable {
         return (files ?? []).compactMap { file in
             guard let data = try? Data(contentsOf: file),
                   let record = try? PropertyListDecoder().decode(Self.self, from: data),
-                  FileManager.default.fileExists(atPath: record.backup) else { return nil }
+                  FileManager.default.fileExists(atPath: record.backup) ||
+                  (record.backup.hasPrefix("/private/var/tmp/.apfs-exchange-") &&
+                   FileManager.default.fileExists(atPath: URL(fileURLWithPath: record.backup).deletingLastPathComponent().path))
+                  else { return nil }
             return record
         }
     }
@@ -81,7 +86,8 @@ struct Replacement: Codable {
         guard ac_recheck(source, backup, plan.ptr, ACBefore, &errorReport) else { throw Problem(errorReport.errorText) }
         guard identities(swapped: false) else { throw Problem("交换前应用身份异常") }
         guard renamex_np(from, to, UInt32(RENAME_SWAP)) == 0 else {
-            throw Problem("无法交换应用，原安装未动：\(String(cString: strerror(errno)))。可改为导出副本。")
+            if errno == EPERM { throw AppManagementDenied() }
+            throw Problem("替换失败，原件未动：\(String(cString: strerror(errno)))")
         }
         // From this instruction on the stage may hold the only original.
         canDiscard = false

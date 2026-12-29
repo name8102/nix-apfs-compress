@@ -134,15 +134,19 @@ enum Service {
         var processes = Set<String>()
         var owners: String { processes.sorted().prefix(4).joined(separator: "、") }
         var writable = Set<String>()
-        var example: String? { writable.sorted().first ?? open.sorted().first }
+        var blocking = Set<String>()
+        var example: String? { writable.sorted().first ?? blocking.sorted().first ?? open.sorted().first }
     }
 
     // A snapshot cannot prevent a subsequent open; the user must stop writers.
-    static func usage(_ path: String, scan: Scan? = nil) throws -> Usage {
+    static func usage(_ path: String, scan: Scan? = nil, replacing: Bool = false) throws -> Usage {
         let data = try output("/usr/sbin/lsof", ["-nP", "-F0pcfanDi", "-u", String(geteuid())])
         var result = Usage()
         var checked = false, write = false
         var process = ""
+        var pid: Int32 = 0
+        var mapped = false, added = false, readOnly = false
+        var inode: UInt64?
         var device: UInt32?
         var inodes: [UInt64] = []
         for field in data.split(separator: 0) {
@@ -150,22 +154,39 @@ enum Service {
             guard let tag = value.first else { continue }
             let text = value.dropFirst()
             switch tag {
+            case 112: // p: process ID
+                pid = Int32(String(decoding: text, as: UTF8.self)) ?? 0
             case 99: // c: process name
                 process = String(decoding: text, as: UTF8.self)
             case 102: // f: new descriptor
+                mapped = text.elementsEqual("txt".utf8)
+                added = false
+                readOnly = false
+                inode = nil
                 write = false
                 device = nil
             case 97: // a: w or u (read/write); missing access is unknown
+                readOnly = text.first == 114
                 write = text.first == 119 || text.first == 117
             case 68: // D: hex st_dev
                 device = UInt32(String(decoding: text.dropFirst(2), as: UTF8.self), radix: 16)
             case 105: // i
-                if let scan, device == UInt32(bitPattern: scan.report.device),
-                   let inode = UInt64(String(decoding: text, as: UTF8.self)) { inodes.append(inode) }
+                inode = UInt64(String(decoding: text, as: UTF8.self))
+                if let scan, device == UInt32(bitPattern: scan.report.device), let inode {
+                    inodes.append(inode)
+                    added = true
+                }
             case 110 where text.first == 47: // n: absolute path
                 checked = true
                 let name = String(decoding: text, as: UTF8.self)
                 if name == path || name.hasPrefix(path + "/") {
+                    if path.lowercased().hasSuffix(".app"), !write, let device, let inode,
+                       ac_passive(pid, path, name, device, inode, mapped, readOnly) {
+                        if added { inodes.removeLast() }
+                        if replacing { continue }
+                    } else {
+                        result.blocking.insert(name)
+                    }
                     result.open.insert(name)
                     if !process.isEmpty { result.processes.insert(process) }
                     if write { result.writable.insert(name) }
@@ -174,25 +195,32 @@ enum Service {
             }
         }
         guard checked, !String(decoding: data, as: UTF8.self).contains("lsof: WARNING:") else {
-            throw Problem("未能核对当前用户打开的文件，已停止检查。")
+            throw Problem("无法核实当前占用。")
         }
         if result.open.isEmpty, let plan = scan?.plan, ac_busy(plan.ptr, inodes, Int32(inodes.count)) {
-            throw Problem("仍有进程打开了试压清单中的文件。请退出应用及相关后台进程后重试。")
+            throw Problem("试压清单中的文件仍被占用。")
         }
         return result
     }
 
     static func requireIdle(_ path: String, scan: Scan? = nil) throws {
-        let snapshot = try usage(path, scan: scan)
+        let snapshot = try usage(path, scan: scan, replacing: path.lowercased().hasSuffix(".app"))
         if let name = snapshot.example {
             let owners = snapshot.owners.isEmpty ? "相关进程" : snapshot.owners
-            throw Problem("\(owners) 仍在使用文件。请退出相关程序后重试。\n" + name)
+            throw Problem("\(owners) 仍在使用文件或无法确认只读。\n" + name)
         }
     }
 
     static func verify(_ path: String) throws {
         do { _ = try output("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", path]) }
         catch { throw Problem("签名校验失败。\n" + error.localizedDescription) }
+    }
+
+    static func verifyDeveloperID(_ path: String) throws {
+        do {
+            _ = try output("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures",
+                "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", path])
+        } catch { throw Problem("需有效的 Developer ID 签名。可改用「导出压缩副本」。") }
     }
 
     struct Outcome {
@@ -208,15 +236,16 @@ enum Service {
     }
 
     static func replacementRestriction(_ url: URL, owner: uid_t) -> String? {
+        if owner == 0 && Admin.supported(url) { return nil }
         if owner != geteuid() {
             let who = owner == 0 ? "管理员（root）" : "其他用户"
-            return "应用属于" + who + "，替换无法保留原属主。只能导出副本，原安装不变。"
+            return "应用属于" + who + "，仅可导出副本。"
         }
         let parent = url.deletingLastPathComponent()
         guard FileManager.default.isWritableFile(atPath: parent.path),
               !parent.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
               url.path != Bundle.main.bundlePath else {
-            return "仅可替换上层目录可写的独立应用，不能替换本程序。可导出副本。"
+            return "无法原位替换，仅可导出副本。"
         }
         return nil
     }
@@ -227,7 +256,7 @@ enum Service {
                             recycle: (URL) throws -> URL? = Replacement.trash) throws -> Outcome {
         let url = URL(fileURLWithPath: source)
         guard url.pathExtension.lowercased() == "app", try canonical(url).path == source else {
-            throw Problem("需要选择应用本身，不支持符号链接。")
+            throw Problem("请选择应用本身，而非符号链接。")
         }
         var original = stat()
         guard lstat(source, &original) == 0, original.st_mode & S_IFMT == S_IFDIR else {
@@ -249,7 +278,10 @@ enum Service {
         }
         guard prepared.report.rootID == original.st_ino, prepared.report.device == original.st_dev,
               prepared.report.bundle, prepared.report.errors == 0 else { throw Problem("应用已变化或有文件无法读取。") }
-        guard prepared.report.saving > 0 else { throw Problem("没有可再节省至少 10% 的候选文件。未改动原应用。") }
+        guard prepared.report.saving > 0 else { throw Problem("没有文件可再节省 10%。") }
+        if exportTo == nil && original.st_uid == 0 {
+            return try Admin.compress(url, scan: prepared, phase: phase)
+        }
         return try apply(source, scan: prepared, destination: exportTo.map(Destination.export) ?? .replaceApp,
                          progress: progress, phase: phase, recycle: recycle)
     }
@@ -289,8 +321,8 @@ enum Service {
             guard (attrs[.systemNumber] as? NSNumber)?.int32Value == scan.report.device,
                   dir.path != source, !dir.path.hasPrefix(source + "/"),
                   !dir.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") })
-            else { throw Problem("请选择同一 APFS 卷上的独立目录，不能放在应用包内。") }
-            guard installing || !fm.fileExists(atPath: target.path) else { throw Problem("目标下已有同名应用。请另选文件夹，不会覆盖原件。") }
+            else { throw Problem("请选择同卷、应用包外的目录。") }
+            guard installing || !fm.fileExists(atPath: target.path) else { throw Problem("已有同名应用，请另选目录。") }
             phase("验证原应用签名")
             try verify(source)
             phase("制作压缩副本")
@@ -333,7 +365,7 @@ enum Service {
                 r.rootID = exchange.installedID
                 receipt.originalInTrash = try exchange.exchange(plan: plan, canDiscard: &canDiscard, recycle: recycle)
             } else if renamex_np(copy, destination, UInt32(RENAME_EXCL)) != 0 {
-                throw Problem("无法交付副本：\(String(cString: strerror(errno)))。未覆盖任何已有目标。")
+                throw Problem("导出失败：\(String(cString: strerror(errno)))")
             }
         }
         receipt.skipped = max(0, scan.report.candidates - Int64(receipt.entries.count))

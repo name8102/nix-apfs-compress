@@ -6,6 +6,29 @@ func expect(_ predicate: @autoclosure () throws -> Bool, _ reason: String) throw
 
 @main
 struct Smoke {
+    static func checkMappings(_ app: URL, _ resource: URL) throws {
+        let file = try FileHandle(forUpdating: resource)
+        defer { try? file.close() }
+        var st = stat()
+        try expect(fstat(file.fileDescriptor, &st) == 0, "stat mapped resource")
+        func passive() -> Bool {
+            ac_passive(getpid(), app.path, resource.path, UInt32(bitPattern: st.st_dev), st.st_ino, true, false)
+        }
+        let device = UInt32(bitPattern: st.st_dev)
+        try expect(!ac_passive(getpid(), app.path, resource.path, device, st.st_ino, false, false), "unknown access")
+        try expect(!ac_passive(getpid(), app.path, resource.path, device, st.st_ino + 1, false, true), "changed inode")
+        try expect(!ac_passive(getpid(), app.path, resource.path, device, st.st_ino, true, true), "missing region")
+        let length = Int(getpagesize())
+        let read = mmap(nil, length, PROT_READ, MAP_PRIVATE, file.fileDescriptor, 0)
+        try expect(read != MAP_FAILED, "map read-only")
+        defer { munmap(read, length) }
+        try expect(passive(), "external private read mapping")
+        let write = mmap(nil, length, PROT_READ | PROT_WRITE, MAP_SHARED, file.fileDescriptor, 0)
+        try expect(write != MAP_FAILED, "map writable")
+        defer { munmap(write, length) }
+        try expect(!passive(), "one writable mapping among multiple mappings")
+    }
+
     static func checkContentsExchange(_ source: URL, _ candidate: URL) throws {
         let original = try Service.scan(source.path, policy: Policy())
         let plan = original.plan!
@@ -93,6 +116,17 @@ struct Smoke {
     }
 
     static func main() throws {
+        try expect(!Admin.trustedLocation("/tmp/apfs-compact-once"), "writable helper")
+        var output = Admin.Output(receipt: Receipt(path: "/Applications/Fixture.app", copy: false))
+        output.accept("S /private/var/tmp/.apfs-exchange-abcd1234 123 456")
+        output.accept("M 5 8192 100 200 8 4096")
+        output.accept("T /Users/test/.Trash/Fixture.app")
+        try expect(!output.invalid && output.receipt.saving == 4096 && output.receipt.contentsID == 456, "admin receipt")
+        output.accept("A")
+        try expect(output.error is Replacement.AppManagementDenied, "App Management denial")
+        output = Admin.Output(receipt: Receipt(path: "/Applications/Fixture.app", copy: false))
+        output.accept("S /tmp/not-accepted 1 2")
+        try expect(output.invalid, "untrusted staging location")
         let fm = FileManager.default
         let work = try Service.canonical(fm.temporaryDirectory).appendingPathComponent(UUID().uuidString)
         let tree = work.appendingPathComponent("树")
@@ -199,7 +233,12 @@ struct Smoke {
         _ = try Service.output("/usr/bin/xattr", ["-w", "test.preserve", "fixture", info.path])
         _ = try Service.output("/bin/chmod", ["+a", NSUserName() + " allow read", info.path])
         let previous = try Service.scan(installed.path)
-        let inUse = try FileHandle(forReadingFrom: resource)
+        try checkMappings(installed, resource)
+        let reader = try FileHandle(forReadingFrom: resource)
+        try Service.requireIdle(installed.path)
+        try expect(try Service.usage(installed.path).blocking.isEmpty, "external read-only resource")
+        try reader.close()
+        let inUse = try FileHandle(forUpdating: resource)
         do {
             _ = try Service.compressApp(installed.path, cached: nil, recycle: { _ in fatalError() })
             throw Problem("replaced busy application")

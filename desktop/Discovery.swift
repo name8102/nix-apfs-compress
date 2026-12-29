@@ -20,6 +20,7 @@ struct Target: Identifiable {
     var version = ""
     var cask: String?
     var replacementRestriction: String?
+    var needsAdministrator = false
     var id: String { path }
     var app: Bool { path.lowercased().hasSuffix(".app") }
     var scan: Scan?
@@ -37,6 +38,7 @@ struct Target: Identifiable {
             var root = stat()
             if lstat(path, &root) == 0 {
                 item.replacementRestriction = Service.replacementRestriction(url, owner: root.st_uid)
+                item.needsAdministrator = root.st_uid == 0 && item.replacementRestriction == nil
             }
             let file = url.appendingPathComponent("Contents/Info.plist")
             var infoStat = stat()

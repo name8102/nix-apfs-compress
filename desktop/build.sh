@@ -2,23 +2,61 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=14.0
+pin="${XDG_CONFIG_HOME:-$HOME/.config}/apfs-compact/macos-signing.sha1"
+identity=-
+if [[ "${1:-}" != test && ( -e "$pin" || -L "$pin" ) ]]; then
+    identity=$(cat "$pin")
+    if [[ ! "$identity" =~ ^[a-fA-F0-9]{40}$ ]]; then
+        echo "Expected a code signing certificate fingerprint in $pin" >&2
+        exit 1
+    fi
+fi
+
+sign() {
+    local target="$1" id="$2" requirement="identifier \"$2\""
+    if [[ "$identity" != - ]]; then
+        requirement+=" and certificate leaf = H\"$identity\""
+    fi
+    /usr/bin/codesign --force --identifier "$id" --options runtime --timestamp=none --sign "$identity" "$target"
+    /usr/bin/codesign --verify --deep --strict --all-architectures -R="$requirement" "$target"
+}
+
 out="$PWD/build/desktop"
 mkdir -p "$out"
 flags=(-std=c++20 -O2 -fblocks -Wall -Wextra -Werror -I native)
+once="$out/once/apfs-compact-once"
+mkdir -p "$out/once"
+/usr/bin/clang++ "${flags[@]}" desktop/Admin.cc -lcompression -lz -o "$once"
+/usr/bin/clang++ "${flags[@]}" -c desktop/AdminLaunch.cc -o "$out/AdminLaunch.o"
 /usr/bin/clang++ "${flags[@]}" -c desktop/Engine.cc -o "$out/Engine.o"
 /usr/bin/clang++ "${flags[@]}" -fobjc-arc -c desktop/Activity.mm -o "$out/Activity.o"
-swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Discovery.swift desktop/Replacement.swift
-       "$out/Engine.o" "$out/Activity.o" -lc++ -lcompression -lz -lsqlite3 -framework CoreServices)
+swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Discovery.swift desktop/Replacement.swift desktop/Admin.swift
+       "$out/Engine.o" "$out/Activity.o" "$out/AdminLaunch.o" -lc++ -lcompression -lz -lsqlite3 -framework CoreServices)
 if [[ "${1:-}" == test ]]; then
+    if "$once" Fixture.app 1 2 3 >/dev/null; then
+        echo "The worker must reject an unprivileged invocation" >&2
+        exit 1
+    fi
     /usr/bin/swiftc "${swift[@]}" desktop/Tests/Smoke.swift -o "$out/test"
     exec "$out/test"
 fi
+sign "$once" io.github.name8102.APFSCompact.once
 app="$out/APFS Compact.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 /usr/bin/swiftc "${swift[@]}" desktop/Browser.swift desktop/App.swift -o "$app/Contents/MacOS/APFSCompact"
-cp desktop/Info.plist "$app/Contents/Info.plist"
+info="$app/Contents/Info.plist"
+cp desktop/Info.plist "$info"
+hash=$(/usr/bin/shasum -a 256 "$once" | cut -d' ' -f1)
+/usr/bin/plutil -insert ACAdminSHA256 -string "$hash" "$info"
+if [[ "${1:-}" == admin ]]; then
+    store=$(nix store add-path --name apfs-compact-once "$out/once")
+    root="$HOME/Library/Application Support/APFS Compact/Tools"
+    mkdir -p "$root"
+    nix build --out-link "$root/once" "$store"
+    cmp "$once" "$store/apfs-compact-once"
+    /usr/bin/plutil -insert ACAdminTool -string "$store/apfs-compact-once" "$info"
+fi
 /usr/bin/swift desktop/Icon.swift "$out/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-/usr/bin/codesign --force --sign - "$app"
-/usr/bin/codesign --verify --strict --deep "$app"
+sign "$app" io.github.name8102.APFSCompact
 echo "$app"

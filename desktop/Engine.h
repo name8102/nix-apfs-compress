@@ -28,6 +28,7 @@ typedef void (^ACMarker)(uint64_t inode, int64_t size, int64_t sec, int64_t ns,
 ACPlan *ac_plan(void);
 void ac_release(ACPlan *plan);
 // Cross-check all open inodes on the target device, independent of path rendering.
+bool ac_passive(int pid, const char *app, const char *file, uint32_t device, uint64_t inode, bool mapped, bool readOnly);
 bool ac_busy(const ACPlan *plan, const uint64_t *inodes, int count);
 // A null plan inventories metadata only. An estimate populates an in-memory
 // allowlist; a write can never add entries. Bundle exports require a NEW path.
@@ -46,6 +47,8 @@ typedef struct {
     int64_t modified, replaced, metadata;
     bool complete;
 } ACActivity;
+int ac_authorize(const char *tool, const char *name, int32_t device, uint64_t root, uint64_t contents,
+                 void (^event)(const char *line));
 ACActivity ac_activity(const char *path, bool (^cancelled)(void));
 
 #ifdef __cplusplus

@@ -10,8 +10,12 @@ Never include tokens, full launchd environments, Nix configuration or key files.
 ## Boundaries
 
 - Keep normal Nix signature and trust policy. Only the system-installed Nix
-  package is suitable for privileged work. Do not run code from a writable
+  package is suitable for privileged Store maintenance. Do not run code from a writable
   checkout, an archive, or an unreviewed fork with sudo.
+- The desktop app never needs to run as root. Its [optional one-shot worker](desktop/README.md#enabling-one-time-authorization)
+  is a separate, pinned, root-owned executable for a single signed application
+  in `/Applications`. It is not a general privileged file writer. Do not grant
+  passwordless access or weaken file permissions to enable it.
 - Backfill uses a private same-volume clone and journal. It checks permissions,
   NAR hashes and identities before replacing a registered path. Repacking an
   anchor and the subsequent Nix relink are separate steps. Do not delete the

@@ -27,6 +27,7 @@ final class Browser: ObservableObject {
     @Published var records: [Receipt] = []
     @Published var retained: [UUID: String] = [:]
     @Published var message: String?
+    @Published var showAppManagement = false
     @Published var notice = ""
     @Published var status = ""
     @Published var writing = false
@@ -70,7 +71,7 @@ final class Browser: ObservableObject {
         records = receipts
         let interrupted = Replacement.interrupted()
         if !interrupted.isEmpty {
-            message = "发现未完成的应用交换。请先在访达用 ⇧⌘G 核对以下位置，切勿直接清除暂存目录。\n" +
+            message = "替换中断。请核对以下位置，勿删除暂存目录：\n" +
                 interrupted.map { $0.source + "\n" + $0.backup }.joined(separator: "\n")
         }
         // Don't automatically traverse a restored personal folder or a large Store.
@@ -143,6 +144,7 @@ final class Browser: ObservableObject {
                 return !Task.isCancelled
             }
             do { try await body(progress) }
+            catch is Replacement.AppManagementDenied { showAppManagement = true }
             catch { if !Task.isCancelled { message = error.localizedDescription } }
             status = ""
             token = UUID()
@@ -160,7 +162,18 @@ final class Browser: ObservableObject {
         scan([item], estimate: estimate)
     }
 
-    func scan(_ list: [Target], estimate: Bool) {
+    func requestApp(_ item: Target) {
+        guard !busy else { return }
+        if item.needsAdministrator && item.scan?.plan == nil {
+            scan([item], estimate: true, confirmReplacement: true)
+        } else if item.needsAdministrator && (item.scan?.report.saving ?? 0) == 0 {
+            message = "没有符合条件的文件。"
+        } else {
+            pending = item
+        }
+    }
+
+    func scan(_ list: [Target], estimate: Bool, confirmReplacement: Bool = false) {
         guard !list.isEmpty else { return }
         run(estimate ? "只读试压" : "统计占用") { [self] progress in
             var failures = 0
@@ -201,21 +214,27 @@ final class Browser: ObservableObject {
                     }
                 }
             }
+            if confirmReplacement, !Task.isCancelled, let i = index(list[0].path) {
+                let item = targets[i]
+                if let failure = item.failure { message = failure }
+                else if let r = item.scan?.report, r.errors == 0 && r.saving > 0 { pending = item }
+                else { message = "没有符合条件的文件。" }
+            }
             if list.count > 1 {
-                notice = Task.isCancelled ? "已停止，保留已完成的结果。" : "已检查 \(list.count) 项，\(failures) 项无法访问。"
+                notice = Task.isCancelled ? "已停止。" : "已检查 \(list.count) 项，\(failures) 项无法访问。"
             }
         }
     }
 
     func usage(_ item: Target) {
-        run("核对当前用户打开的文件") { [self] _ in
+        run("检查占用") { [self] _ in
             let result = try await Task.detached { try Service.usage(item.path) }.value
             if let i = index(item.path) { targets[i].usage = result }
         }
     }
 
     func activity(_ item: Target) {
-        run("回放近期文件事件 · " + item.name) { [self] _ in
+        run("查询近期变化 · " + item.name) { [self] _ in
             let worker = Task.detached(priority: .utility) { ac_activity(item.path) { Task.isCancelled } }
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             if !Task.isCancelled, let i = index(item.path) { targets[i].activity = result }
@@ -231,7 +250,7 @@ final class Browser: ObservableObject {
             panel.canChooseFiles = false
             panel.canCreateDirectories = true
             panel.prompt = "导出压缩副本"
-            panel.message = "请选择同卷目录，不会替换原安装。保留两份会额外占用空间。"
+            panel.message = "请选择同一卷上的目录。"
             guard panel.runModal() == .OK, let url = panel.url else { return }
             parent = url
         }
@@ -260,9 +279,9 @@ final class Browser: ObservableObject {
             records.insert(record, at: 0)
             let delta = bytes(record.saving)
             notice = item.name + (record.copy ? " · 副本内减少 " : " · 文件分配量减少 ") + delta
-            if item.app && !record.copy { notice += " · 原件已移入废纸篓，仍占空间" }
-            if !saveError.isEmpty { message = "文件已处理，但记录未能保存：\(saveError)" }
-            if let warning = outcome.warning { message = "仅完成了部分文件，已完成的更改保留。\n" + warning }
+            if item.app && !record.copy { notice += " · 原件已移入废纸篓" }
+            if !saveError.isEmpty { message = "已压缩，记录保存失败：\(saveError)" }
+            if let warning = outcome.warning { message = item.app ? warning : "部分文件未压缩。\n" + warning }
             if record.copy {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.path)])
             } else if let i = index(item.path) {
@@ -275,13 +294,13 @@ final class Browser: ObservableObject {
     }
 
     func check(_ receipt: Receipt) {
-        run("复查压缩标志与分配量") { [self] progress in
+        run("复查留存") { [self] progress in
             let task = Task.detached(priority: .utility) {
                 try Service.scan(receipt.path, receipt: receipt, progress: progress)
             }
             let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
             let percent = Double(result.remaining) / Double(max(1, receipt.saving))
-            retained[receipt.id] = "已核实留存 " + bytes(result.remaining) + "（" + percent.formatted(.percent.precision(.fractionLength(1))) + "）"
+            retained[receipt.id] = "留存 " + bytes(result.remaining) + "（" + percent.formatted(.percent.precision(.fractionLength(1))) + "）"
                 + (result.report.errors > 0 ? " · 部分路径不可读" : "")
         }
     }
