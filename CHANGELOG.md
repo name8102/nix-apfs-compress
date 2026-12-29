@@ -1,6 +1,6 @@
 # Changes
 
-## APFS Compact 0.5.2 — 2026-12-29
+## APFS Compact 0.5.2 preview — 2026-12-29
 
 First [desktop release](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)
 for Apple silicon, macOS 14.4 or later. The GUI is versioned independently

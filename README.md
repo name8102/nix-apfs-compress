@@ -8,7 +8,9 @@
 
 ## APFS Compact for Mac
 
-**[Download APFS Compact 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)** · [Desktop guide](desktop/README.md) · [中文指南](desktop/README.zh-CN.md)
+**[APFS Compact 0.5.2 · Preview](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)** · [Desktop guide](desktop/README.md) · [中文指南](desktop/README.zh-CN.md)
+
+> Tested on macOS 27.0.1. macOS 15 verification is pending. Try an exported copy first.
 
 See how much space apps and folders already save, select several items to compress, then check how much is still compressed after an update. The standalone app needs **Apple silicon and macOS 14.4+**, not Nix. Its interface is in Simplified Chinese.
 

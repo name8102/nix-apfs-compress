@@ -8,7 +8,9 @@
 
 ## APFS Compact 图形界面
 
-**[下载 APFS Compact 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)** · [安装、使用与恢复](desktop/README.zh-CN.md)
+**[下载 APFS Compact 0.5.2 预发布版](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)** · [安装、使用与恢复](desktop/README.zh-CN.md)
+
+> 已在 macOS 27.0.1 验证，macOS 15 兼容性待确认。建议先导出副本测试。
 
 查看应用和目录已经节省的空间，批量压缩，更新后再复查还保留了多少收益。适用于 **Apple 芯片 Mac、macOS 14.4 及以上**，简体中文界面，不需要 Nix。
 

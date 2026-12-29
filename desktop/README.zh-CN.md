@@ -1,6 +1,8 @@
 # APFS Compact 使用指南
 
-[下载 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2) · [English](README.md) · [恢复原件](#恢复原件)
+[下载 0.5.2 预发布版](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2) · [English](README.md) · [恢复原件](#恢复原件)
+
+> **兼容性**：14.4 是编译目标。本机 macOS 27.0.1 测试通过，早前 macOS 15 的测试曾异常中止，尚待复验。建议先导出副本，目录操作请先用可丢弃的数据测试。
 
 APFS Compact 用 macOS 原生压缩减少磁盘占用。文件保留原来的路径和格式，打开时由系统透明解压。适合较少改动的应用、工具链和缓存。无需 Nix、Python 或后台服务。
 

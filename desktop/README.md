@@ -1,6 +1,8 @@
 # APFS Compact for macOS
 
-[中文指南](README.zh-CN.md) · [Release 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2) · [Recovery](#interrupted-application-exchanges)
+[中文指南](README.zh-CN.md) · [Preview 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2) · [Recovery](#interrupted-application-exchanges)
+
+> **Compatibility:** 14.4 is the build target. Tested locally on macOS 27.0.1; an earlier macOS 15 test stopped unexpectedly and a rerun is pending. Start with an exported copy or a disposable folder.
 
 See what's compressed, compact apps and infrequently changed files, and
 recheck savings after normal use. macOS reads compressed files directly.
