@@ -19,6 +19,7 @@ struct Target: Identifiable {
     let section: SectionID
     var version = ""
     var cask: String?
+    var replacementRestriction: String?
     var id: String { path }
     var app: Bool { path.lowercased().hasSuffix(".app") }
     var scan: Scan?
@@ -33,6 +34,10 @@ struct Target: Identifiable {
         let url = URL(fileURLWithPath: path)
         var item = Target(path: path, name: name ?? url.lastPathComponent, section: section)
         if item.app {
+            var root = stat()
+            if lstat(path, &root) == 0 {
+                item.replacementRestriction = Service.replacementRestriction(url, owner: root.st_uid)
+            }
             let file = url.appendingPathComponent("Contents/Info.plist")
             var infoStat = stat()
             if lstat(file.path, &infoStat) == 0, infoStat.st_mode & S_IFMT == S_IFREG,

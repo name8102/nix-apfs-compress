@@ -8,6 +8,30 @@ struct Replacement: Codable {
     let originalID: UInt64
     let compressedID: UInt64
     let device: Int32
+    struct Contents: Codable {
+        let original, compressed: UInt64
+    }
+    let contents: Contents?
+
+    init(source: String, backup: String, originalID: UInt64, report: ACReport) {
+        self.source = source
+        self.backup = backup
+        self.originalID = originalID
+        compressedID = report.rootID
+        device = report.device
+        contents = report.originalContents == 0 ? nil :
+            Contents(original: report.originalContents, compressed: report.compressedContents)
+    }
+
+    var installedID: UInt64 { contents == nil ? compressedID : originalID }
+
+    // macOS can rewrite both MAC labels on a whole-wrapper swap. Keep
+    // labelled wrappers at their paths instead of interpreting private labels.
+    static func preserveRoot(_ path: String) throws -> Bool {
+        if getxattr(path, "com.apple.macl", nil, 0, 0, XATTR_NOFOLLOW) >= 0 { return true }
+        guard errno == ENOATTR else { throw Problem("无法核实应用的访问标签：" + path) }
+        return false
+    }
 
     static var folder: URL { Receipt.folder.deletingLastPathComponent().appendingPathComponent("Exchanges") }
 
@@ -33,6 +57,18 @@ struct Replacement: Codable {
             && (st.st_mode & S_IFMT) == S_IFDIR
     }
 
+    private var from: String { contents == nil ? source : source + "/Contents" }
+    private var to: String { contents == nil ? backup : backup + "/Contents" }
+
+    private func identities(swapped: Bool) -> Bool {
+        if let contents {
+            return identity(source, originalID) && identity(backup, compressedID)
+                && identity(from, swapped ? contents.compressed : contents.original)
+                && identity(to, swapped ? contents.original : contents.compressed)
+        }
+        return identity(from, swapped ? compressedID : originalID) && identity(to, swapped ? originalID : compressedID)
+    }
+
     func exchange(plan: Plan, canDiscard: inout Bool, recycle: (URL) throws -> URL?) throws -> String? {
         let fm = FileManager.default
         let log = Self.folder.appendingPathComponent(UUID().uuidString + ".plist")
@@ -43,20 +79,21 @@ struct Replacement: Codable {
 
         var errorReport = ACReport()
         guard ac_recheck(source, backup, plan.ptr, ACBefore, &errorReport) else { throw Problem(errorReport.errorText) }
-        guard renamex_np(source, backup, UInt32(RENAME_SWAP)) == 0 else {
+        guard identities(swapped: false) else { throw Problem("交换前应用身份异常") }
+        guard renamex_np(from, to, UInt32(RENAME_SWAP)) == 0 else {
             throw Problem("无法交换应用，原安装未动：\(String(cString: strerror(errno)))。可改为导出副本。")
         }
         // From this instruction on the stage may hold the only original.
         canDiscard = false
         do {
-            guard identity(source, compressedID), identity(backup, originalID) else { throw Problem("交换后的应用身份异常") }
+            guard identities(swapped: true) else { throw Problem("交换后的应用身份异常") }
             try Service.verify(source)
             guard ac_recheck(source, backup, plan.ptr, ACExchanged, &errorReport) else { throw Problem(errorReport.errorText) }
             return try recycle(URL(fileURLWithPath: backup))?.path
         } catch {
-            guard identity(source, compressedID), identity(backup, originalID),
-                  renamex_np(source, backup, UInt32(RENAME_SWAP)) == 0,
-                  identity(source, originalID), identity(backup, compressedID) else {
+            guard identities(swapped: true),
+                  renamex_np(from, to, UInt32(RENAME_SWAP)) == 0,
+                  identities(swapped: false) else {
                 keepLog = true
                 throw Problem("无法确认回退状态，已保留现场。请核对这两个位置：\n\(source)\n\(backup)\n" + error.localizedDescription)
             }

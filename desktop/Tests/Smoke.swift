@@ -6,6 +6,92 @@ func expect(_ predicate: @autoclosure () throws -> Bool, _ reason: String) throw
 
 @main
 struct Smoke {
+    static func checkContentsExchange(_ source: URL, _ candidate: URL) throws {
+        let original = try Service.scan(source.path, policy: Policy())
+        let plan = original.plan!
+        var r = ACReport()
+        try expect(ac_apply(source.path, plan.ptr, candidate.path, true, &r,
+                            { _, _ in true }, { _, _, _, _, _, _ in }), "stage Contents")
+        let extra = "Outside"
+        for url in [source, candidate] { try Data().write(to: url.appendingPathComponent(extra)) }
+        let withExtra = try Service.scan(source.path, policy: Policy())
+        try expect(!ac_compare(source.path, candidate.path, withExtra.plan!.ptr, true, &r)
+                   && r.errorText.contains("Contents 外"), "extra sibling accepted")
+        for url in [source, candidate] { try FileManager.default.removeItem(at: url.appendingPathComponent(extra)) }
+        func prepare() throws -> (Replacement, Plan) {
+            let scan = try Service.scan(source.path, policy: Policy())
+            try expect(ac_compare(source.path, candidate.path, scan.plan!.ptr, true, &r), r.errorText)
+            return (Replacement(source: source.path, backup: candidate.path,
+                                originalID: original.report.rootID, report: r), scan.plan!)
+        }
+        let (exchange, first) = try prepare()
+        var discard = false
+        do {
+            _ = try exchange.exchange(plan: first, canDiscard: &discard) { _ in throw Problem("模拟回收失败") }
+            throw Problem("missing rollback")
+        } catch let p as Problem where p.message.contains("原应用已恢复") {}
+        try expect(discard && exchange.installedID == original.report.rootID, "Contents rollback")
+        let (retry, second) = try prepare()
+        let trash = candidate.deletingLastPathComponent().appendingPathComponent("Original.app")
+        _ = try retry.exchange(plan: second, canDiscard: &discard) { old in
+            try FileManager.default.moveItem(at: old, to: trash)
+            return trash
+        }
+        var info = stat()
+        try expect(lstat(trash.path + "/Contents", &info) == 0 && info.st_ino == r.originalContents,
+                   "wrong Contents in Trash")
+        let receipt = Receipt(path: source.path, copy: false, device: r.device, root: retry.installedID,
+                              contentsID: retry.contents?.compressed)
+        try expect(try Service.scan(source.path, receipt: receipt).report.compressed > 0, "wrong Contents published")
+        var outdated = receipt
+        outdated.contentsID = r.originalContents
+        do {
+            _ = try Service.scan(source.path, receipt: outdated)
+            throw Problem("wrong Contents receipt accepted")
+        } catch let p as Problem where p.message.contains("应用内容目录已被替换") {}
+        try Service.verify(trash.path)
+        print("Labelled wrapper: Contents rollback, original and installed identities verified")
+    }
+
+    // Touch status times on both trees, then change labels and data without
+    // changing file size or mtime. The result must not depend on codesign.
+    static func checkExchangeGuards(_ source: URL, _ candidate: URL) throws {
+        let plan = try Service.scan(source.path, policy: Policy()).plan!
+        var report = ACReport()
+        try expect(ac_apply(source.path, plan.ptr, candidate.path, true, &report,
+                            { _, _ in true }, { _, _, _, _, _, _ in }), "stage guard fixture")
+        try expect(ac_compare(source.path, candidate.path, plan.ptr, false, &report), report.errorText)
+        func check(_ position: ACPosition) -> Bool {
+            ac_recheck(source.path, candidate.path, plan.ptr, position, &report)
+        }
+        let suffix = "/Contents/Resources/resource.dat"
+        let a = source.path + suffix, b = candidate.path + suffix
+        func mark(_ path: String, _ add: Bool) throws {
+            let args = add ? ["-w", "test.status", "1"] : ["-d", "test.status"]
+            _ = try Service.output("/usr/bin/xattr", args + [path])
+        }
+        try expect(check(ACBefore), "pre-swap check")
+        try mark(a, true)
+        try mark(a, false)
+        try expect(!check(ACBefore), "pre-swap status change accepted")
+        try expect(renamex_np(source.path, candidate.path, UInt32(RENAME_SWAP)) == 0, "guard swap")
+        try mark(a, true)
+        try expect(!check(ACExchanged) && report.errorText.contains("扩展属性"), "label change accepted")
+        try mark(a, false)
+        try expect(check(ACExchanged), "ctime-only changes rejected: " + report.errorText)
+
+        var st = stat()
+        try expect(lstat(b, &st) == 0, "stat original")
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: b))
+        try handle.write(contentsOf: Data([66]))
+        try expect(futimens(handle.fileDescriptor, [st.st_atimespec, st.st_mtimespec]) == 0, "restore mtime")
+        try handle.close()
+        try expect(!check(ACExchanged) && report.errorText.contains("文件内容"), "modified original accepted")
+        try expect(renamex_np(source.path, candidate.path, UInt32(RENAME_SWAP)) == 0, "guard rollback")
+        try expect(!check(ACRestored) && report.errorText.contains("文件内容"), "unsafe cleanup after rollback")
+        print("Exchange guards: ctime-only drift, changed labels and restored-mtime writes distinguished")
+    }
+
     static func main() throws {
         let fm = FileManager.default
         let work = try Service.canonical(fm.temporaryDirectory).appendingPathComponent(UUID().uuidString)
@@ -57,6 +143,11 @@ struct Smoke {
         try expect(receipts.count == 1 && receipts[0].saving > 0, "saved receipt")
         let before = try Service.scan(tree.path, receipt: receipts[0])
         try expect(before.remaining == result.receipt.saving && before.report.compressed == 1, "retention")
+        var earlier = receipts[0]
+        let key = earlier.entries.keys.first!
+        let more = Mark(inode: key.inode, size: key.size, seconds: key.seconds, nanos: key.nanos, blocks: key.blocks + 8)
+        earlier.entries = [more: earlier.saving]
+        try expect(try Service.scan(tree.path, receipt: earlier).remaining == earlier.saving, "block count decreased")
         try FileHandle(forUpdating: untouched).close()
         try expect(try Service.scan(tree.path, receipt: receipts[0]).remaining == 0, "writable open")
         try expect(try Data(contentsOf: untouched) == data, "writable open content")
@@ -81,6 +172,13 @@ struct Smoke {
         _ = try Service.output("/usr/bin/codesign", ["-fs", "-", bundle.path])
         try expect(try !Service.scan(macOS.path).report.canWrite, "bundle interior")
         let original = try Service.scan(bundle.path, policy: policy)
+        try expect(Service.replacementRestriction(bundle, owner: 0)?.contains("root") == true, "root-owned preflight")
+        let wrapped = work.appendingPathComponent("Wrapped.app")
+        try fm.copyItem(at: bundle, to: wrapped)
+        try checkContentsExchange(wrapped, work.appendingPathComponent("WrappedCopy.app"))
+        let disposable = work.appendingPathComponent("Guard.app")
+        try fm.copyItem(at: bundle, to: disposable)
+        try checkExchangeGuards(disposable, work.appendingPathComponent("GuardCopy.app"))
         let out = work.appendingPathComponent("export")
         try fm.createDirectory(at: out, withIntermediateDirectories: false)
         let exported = try Service.apply(bundle.path, scan: original, destination: .export(out))

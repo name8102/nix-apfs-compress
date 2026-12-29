@@ -6,7 +6,12 @@
 
 namespace bundle {
 using Stat = struct stat;
-using Tree = std::map<std::string, Stat>;
+using Digest = std::array<unsigned char, CC_SHA256_DIGEST_LENGTH>;
+struct Entry {
+    Stat st;
+    Digest labels{}, data{};
+};
+using Tree = std::map<std::string, Entry>;
 
 static void require(bool ok, const std::string &reason, const std::string &path)
 {
@@ -34,9 +39,9 @@ static Tree snapshot(const std::string &path)
         require(s.st_uid == ::geteuid() && !(s.st_mode & (S_ISUID | S_ISGID))
                 && !(s.st_flags & (SF_DATALESS | UF_IMMUTABLE | SF_IMMUTABLE))
                 && (S_ISDIR(s.st_mode) || s.st_nlink == 1)
-                && (result.empty() || s.st_dev == result.begin()->second.st_dev),
+                && (result.empty() || s.st_dev == result.begin()->second.st.st_dev),
                 "存在非本人所有、硬链接或受保护的项目，仅支持导出", entry->fts_path);
-        result.emplace(entry->fts_path + path.size(), s);
+        result.emplace(entry->fts_path + path.size(), Entry{s});
     }
 }
 
@@ -76,25 +81,39 @@ static Attributes attributes(const std::string &path)
     return result;
 }
 
-static void compareLabels(const std::string &a, const std::string &b, Stat *staged = nullptr)
+static Digest labelDigest(const std::string &access, const Attributes &attrs)
+{
+    cold::Hash hash;
+    auto add = [&](const std::string &value) {
+        auto size = value.size();
+        hash({reinterpret_cast<const char *>(&size), sizeof(size)});
+        hash(value);
+    };
+    add(access);
+    for (auto &[key, value] : attrs) { add(key); add(value); }
+    return hash.finish();
+}
+
+static std::pair<Digest, Digest> compareLabels(const std::string &a, const std::string &b, Stat &staged)
 {
     auto expected = acl(a), current = acl(b);
     // Directory clones may omit descendant ACLs even with CLONE_ACL.
     // Restore a missing ACL on the private copy only. Never replace an
     // existing (possibly inherited) ACL, and always compare the readback.
-    if (staged && !expected.empty() && current.empty() && !S_ISLNK(staged->st_mode)) {
+    if (!expected.empty() && current.empty() && !S_ISLNK(staged.st_mode)) {
         cold::Fd fd(::open(b.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC));
         Stat before{};
-        require(!::fstat(fd.fd, &before) && cold::same(before, *staged), "暂存文件发生变化", b);
+        require(!::fstat(fd.fd, &before) && cold::same(before, staged), "暂存文件发生变化", b);
         auto value = ::acl_copy_int(expected.data());
         require(value != nullptr, "无法复制 ACL", a);
         auto rc = ::acl_set_fd_np(fd.fd, value, ACL_TYPE_EXTENDED);
         ::acl_free(value);
-        require(!rc && !::fstat(fd.fd, staged) && cold::same(before, *staged), "无法保留 ACL", a);
+        require(!rc && !::fstat(fd.fd, &staged) && cold::same(before, staged), "无法保留 ACL", a);
         current = acl(b);
     }
     require(expected == current, "ACL 不一致", a);
     auto before = attributes(a), after = attributes(b);
+    auto labels = std::make_pair(labelDigest(expected, before), labelDigest(current, after));
     // macOS may bind its own origin token to a newly created or written
     // inode. Never strip, forge, or accept loss of an existing token.
     constexpr auto origin = "com.apple.provenance";
@@ -103,46 +122,63 @@ static void compareLabels(const std::string &a, const std::string &b, Stat *stag
         after.erase(origin);
     }
     require(before == after, "隔离标记、访问标签或其他扩展属性不一致", a);
+    return labels;
 }
 
-static void compareData(const std::string &a, const std::string &b, const Stat &st, const Stat &out)
+// Hash the bytes already read for the initial byte-for-byte comparison.
+// After exchange, a single side can be checked even if both ctimes moved.
+static Digest dataDigest(const std::string &a, const Stat &st, const std::string &b = {}, const Stat *out = nullptr)
 {
-    require(st.st_size == out.st_size, "文件长度不一致", a);
+    cold::Hash hash;
+    if (out) require(st.st_size == out->st_size, "文件长度不一致", a);
     if (S_ISLNK(st.st_mode)) {
         std::array<char, PATH_MAX> x{}, y{};
         auto n = ::readlink(a.c_str(), x.data(), x.size());
-        require(n >= 0 && n < PATH_MAX && ::readlink(b.c_str(), y.data(), y.size()) == n && x == y,
+        require(n >= 0 && n < PATH_MAX && (!out || (::readlink(b.c_str(), y.data(), y.size()) == n && x == y)),
                 "符号链接不一致", a);
-        return;
+        hash({x.data(), static_cast<size_t>(n)});
+        return hash.finish();
     }
     constexpr auto flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC;
-    cold::Fd src(::open(a.c_str(), flags)), dst(::open(b.c_str(), flags));
+    cold::Fd src(::open(a.c_str(), flags)), dst(out ? ::open(b.c_str(), flags) : -1);
     Stat x{}, y{};
-    require(!::fstat(src.fd, &x) && !::fstat(dst.fd, &y)
-            && cold::same(x, st) && cold::same(y, out), "校验时文件发生变化", a);
+    require(!::fstat(src.fd, &x) && cold::same(x, st)
+            && (!out || (!::fstat(dst.fd, &y) && cold::same(y, *out))), "校验时文件发生变化", a);
     std::array<char, 65536> left, right;
     for (off_t pos = 0; pos < st.st_size;) {
         auto n = std::min<ssize_t>(left.size(), st.st_size - pos);
-        require(::read(src.fd, left.data(), n) == n && ::read(dst.fd, right.data(), n) == n
-                && !std::memcmp(left.data(), right.data(), n), "应用内容不一致", a);
+        require(::read(src.fd, left.data(), n) == n
+                && (!out || (::read(dst.fd, right.data(), n) == n && !std::memcmp(left.data(), right.data(), n))),
+                "应用内容不一致", a);
+        hash({left.data(), static_cast<size_t>(n)});
         pos += n;
     }
+    return hash.finish();
 }
 
 struct Pair {
     Tree original, candidate;
+    bool preserveRoot = false;
 
     void compare(const std::string &path, const std::string &copy, const Stat &root, const ACReport &r)
     {
         original = snapshot(path);
         candidate = snapshot(copy);
-        require(cold::same(original.at(""), root) && original.size() == candidate.size()
-                && candidate.at("").st_ino == r.rootID && candidate.at("").st_dev == r.device
+        require(cold::same(original.at("").st, root) && original.size() == candidate.size()
+                && candidate.at("").st.st_ino == r.rootID && candidate.at("").st.st_dev == r.device
                 && r.rootID != root.st_ino && root.st_dev == r.device, "应用已变化", path);
-        for (auto &[suffix, src] : original) {
+        if (preserveRoot)
+            require(original.contains("/Contents") && S_ISDIR(original.at("/Contents").st.st_mode),
+                    "无法保留应用根目录的访问标签，仅支持导出", path);
+        for (auto &[suffix, left] : original) {
+            auto &src = left.st;
             auto a = path + suffix, b = copy + suffix;
             require(candidate.contains(suffix), "副本缺少文件", a);
-            auto &dst = candidate.at(suffix);
+            if (preserveRoot)
+                require(suffix.empty() || suffix == "/Contents" || suffix.starts_with("/Contents/"),
+                        "带访问标签的应用在 Contents 外还有文件，仅支持导出", a);
+            auto &right = candidate.at(suffix);
+            auto &dst = right.st;
             require(src.st_mode == dst.st_mode && src.st_uid == dst.st_uid && src.st_ino != dst.st_ino
                     && (src.st_flags == dst.st_flags || (S_ISREG(src.st_mode)
                         && dst.st_flags == (src.st_flags | UF_COMPRESSED))), "权限或文件标志不一致", a);
@@ -155,20 +191,35 @@ struct Pair {
                         && dst.st_uid == src.st_uid && dst.st_mode == src.st_mode && dst.st_flags == old.st_flags,
                         "无法保留所属组", a);
             }
-            compareLabels(a, b, &dst);
-            if (!S_ISDIR(src.st_mode)) compareData(a, b, src, dst);
+            std::tie(left.labels, right.labels) = compareLabels(a, b, dst);
+            if (!S_ISDIR(src.st_mode)) left.data = right.data = dataDigest(a, src, b, &dst);
         }
     }
 
-    // A swap changes the root's ctime. For every descendant, also check
-    // ctime to catch in-place writes with a restored modification date.
-    static void recheck(const std::string &path, const Tree &expected, bool swapped)
+    void recheck(const std::string &path, const Tree &expected, const Tree &wrapper, bool afterExchange) const
     {
-        for (auto &[suffix, st] : expected) {
+        for (auto &[suffix, body] : expected) {
+            auto file = path + suffix;
+            const bool fixed = preserveRoot && suffix.empty();
+            const auto &entry = fixed ? wrapper.at("") : body;
+            auto st = entry.st;
             Stat now{};
-            require(!::lstat((path + suffix).c_str(), &now) && cold::same(st, now)
-                    && ((swapped && suffix.empty()) || cold::sameTime(st.st_ctimespec, now.st_ctimespec)),
-                    "校验后应用发生变化", path + suffix);
+            require(!::lstat(file.c_str(), &now), "校验后无法读取文件", file);
+            // Swapping a wrapper's sole child changes the parent mtime.
+            if (fixed && afterExchange) st.st_mtimespec = now.st_mtimespec;
+            require(cold::same(st, now) && cold::sameTime(st.st_birthtimespec, now.st_birthtimespec),
+                    "校验后文件身份、权限、大小或修改时间发生变化", file);
+            if (cold::sameTime(st.st_ctimespec, now.st_ctimespec) && !(afterExchange && suffix.empty())) continue;
+            // A swap may refresh status times deep inside a signed bundle.
+            // Keep the pre-swap guard strict. Never infer integrity from a
+            // signature alone: it need not cover all data or security labels.
+            require(afterExchange, "交换前文件状态发生变化", file);
+            require(labelDigest(acl(file), attributes(file)) == entry.labels, "交换后 ACL 或扩展属性发生变化", file);
+            if (!S_ISDIR(st.st_mode))
+                require(dataDigest(file, now) == entry.data, "交换后文件内容发生变化", file);
+            Stat last{};
+            require(!::lstat(file.c_str(), &last) && cold::same(now, last)
+                    && cold::sameTime(now.st_ctimespec, last.st_ctimespec), "复核期间文件再次变化", file);
         }
     }
 };

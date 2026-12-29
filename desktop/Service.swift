@@ -46,6 +46,7 @@ struct Receipt: Codable, Identifiable {
     let copy: Bool
     var device: Int32 = 0
     var root: UInt64 = 0
+    var contentsID: UInt64?
     var originalInTrash: String?
     var skipped: Int64 = 0
     var entries = [Mark: Int64]()
@@ -82,19 +83,30 @@ enum Service {
         var report = ACReport()
         var groups: [Group] = []
         var remaining: Int64 = 0
+        let recorded = receipt.map { Dictionary(grouping: $0.entries, by: { $0.key.inode }) }
         let ok = ac_scan(path, plan?.ptr, Int32(policy?.days ?? 0), policy?.writable ?? false, &report, progress,
             { name, bytes, saving in
                 if let name, let key = String(validatingCString: name), bytes > 0 {
                     groups.append(Group(id: key, bytes: bytes, saving: saving))
                 }
             }, { inode, size, sec, ns, blocks, _ in
-                guard let receipt else { return }
-                let key = Mark(inode: inode, size: size, seconds: sec, nanos: ns, blocks: blocks)
-                remaining += receipt.entries[key] ?? 0
+                // APFS may report fewer blocks later for the same compressed
+                // file. Credit at most the original saving, never that extra drop.
+                guard let matches = recorded?[inode], matches.count == 1, let entry = matches.first,
+                      entry.key.size == size, entry.key.seconds == sec, entry.key.nanos == ns,
+                      blocks <= entry.key.blocks else { return }
+                remaining += entry.value
             })
         guard ok else { throw Problem(report.errorText) }
         if let receipt, receipt.device != report.device || receipt.root != report.rootID {
             throw Problem("目录已被替换或卷身份不同，无法核实旧记录。")
+        }
+        if let id = receipt?.contentsID {
+            var content = stat()
+            guard lstat(path + "/Contents", &content) == 0, content.st_dev == report.device,
+                  content.st_ino == id, content.st_mode & S_IFMT == S_IFDIR else {
+                throw Problem("应用内容目录已被替换，无法核实旧记录。")
+            }
         }
         groups.sort { $0.saving == $1.saving ? $0.bytes > $1.bytes : $0.saving > $1.saving }
         return Scan(report: report, groups: groups, plan: plan, remaining: remaining)
@@ -195,6 +207,20 @@ enum Service {
         case replaceApp
     }
 
+    static func replacementRestriction(_ url: URL, owner: uid_t) -> String? {
+        if owner != geteuid() {
+            let who = owner == 0 ? "管理员（root）" : "其他用户"
+            return "应用属于" + who + "，替换无法保留原属主。只能导出副本，原安装不变。"
+        }
+        let parent = url.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: parent.path),
+              !parent.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
+              url.path != Bundle.main.bundlePath else {
+            return "仅可替换上层目录可写的独立应用，不能替换本程序。可导出副本。"
+        }
+        return nil
+    }
+
     static func compressApp(_ source: String, cached: Scan?, exportTo: URL? = nil,
                             progress: @escaping ACProgress = { _, _ in true },
                             phase: @escaping (String) -> Void = { _ in },
@@ -212,12 +238,7 @@ enum Service {
         }
         if exportTo == nil {
             phase("检查应用占用")
-            let parent = url.deletingLastPathComponent()
-            guard original.st_uid == geteuid(), FileManager.default.isWritableFile(atPath: parent.path),
-                  !parent.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
-                  source != Bundle.main.bundlePath else {
-                throw Problem("仅可替换本人所有、上层目录可写的独立应用。可改用「导出副本」。")
-            }
+            if let reason = replacementRestriction(url, owner: original.st_uid) { throw Problem(reason) }
             try requireIdle(source)
         }
         let prepared: Scan
@@ -300,14 +321,16 @@ enum Service {
             try verify(copy)
             if installing {
                 phase("比对全部文件、权限和安全标签")
-                guard r.errors == 0, ac_compare(source, copy, plan.ptr, &r) else {
+                let preserve = try Replacement.preserveRoot(source)
+                guard r.errors == 0, ac_compare(source, copy, plan.ptr, preserve, &r) else {
                     throw Problem(r.errorText.isEmpty ? "副本有文件无法读取，原应用未动。" : r.errorText)
                 }
                 try verify(source)
                 try requireIdle(source, scan: scan)
                 phase("原路径替换并复核")
-                let exchange = Replacement(source: source, backup: copy, originalID: scan.report.rootID,
-                                           compressedID: r.rootID, device: r.device)
+                let exchange = Replacement(source: source, backup: copy, originalID: scan.report.rootID, report: r)
+                receipt.contentsID = exchange.contents?.compressed
+                r.rootID = exchange.installedID
                 receipt.originalInTrash = try exchange.exchange(plan: plan, canDiscard: &canDiscard, recycle: recycle)
             } else if renamex_np(copy, destination, UInt32(RENAME_EXCL)) != 0 {
                 throw Problem("无法交付副本：\(String(cString: strerror(errno)))。未覆盖任何已有目标。")

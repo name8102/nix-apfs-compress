@@ -392,14 +392,17 @@ bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy, bool in
 }
 
 
-bool ac_compare(const char *path, const char *copy, ACPlan *plan, ACReport *r)
+bool ac_compare(const char *path, const char *copy, ACPlan *plan, bool preserveRoot, ACReport *r)
 {
     auto output = *r;
     ACReport error{};
     auto ok = run(&error, [&] {
         plan->verified.reset();
         auto pair = std::make_unique<bundle::Pair>();
+        pair->preserveRoot = preserveRoot;
         pair->compare(path, copy, plan->root, output);
+        r->originalContents = preserveRoot ? pair->original.at("/Contents").st.st_ino : 0;
+        r->compressedContents = preserveRoot ? pair->candidate.at("/Contents").st.st_ino : 0;
         plan->verified = std::move(pair);
     });
     if (!ok) ::strlcpy(r->failure, error.failure, sizeof(r->failure));
@@ -411,8 +414,8 @@ bool ac_recheck(const char *path, const char *copy, const ACPlan *plan, ACPositi
     return run(r, [&] {
         if (!plan->verified) throw std::runtime_error("未完成应用校验");
         const bool swapped = position == ACExchanged;
-        if (swapped) bundle::compareLabels(copy, path);
-        bundle::Pair::recheck(swapped ? copy : path, plan->verified->original, position != ACBefore);
-        bundle::Pair::recheck(swapped ? path : copy, plan->verified->candidate, position != ACBefore);
+        auto &pair = *plan->verified;
+        pair.recheck(path, swapped ? pair.candidate : pair.original, pair.original, position != ACBefore);
+        pair.recheck(copy, swapped ? pair.original : pair.candidate, pair.candidate, position != ACBefore);
     });
 }

@@ -20,7 +20,9 @@ The smoke test constructs a disposable directory and signed application on
 the local 4 KiB APFS volume. It checks writable opens, busy files, hard links,
 changed files, nested bundles, receipt round trips, signature verification,
 launch, refusal to overwrite an existing export, occupied app rejection,
-original identity after rollback, and preservation of ACLs and extended attributes.
+both exchange boundaries, rollback identity, and preservation of ACLs and
+extended attributes. It exercises status-time changes with and without real
+changes to bytes or labels, including writes with the original mtime restored.
 
 ## What each action means
 
@@ -52,8 +54,19 @@ original identity after rollback, and preservation of ACLs and extended attribut
   newly created files; the tool never fabricates one or accepts loss of an
   existing token. It does not re-sign the program. File identities change:
   some bookmarks or grants may need renewal. Only user-owned, independently
-  installed bundles with a writable parent can be replaced. macOS may ask
-  for App Management access. There is no privileged fallback.
+  installed bundles with a writable parent can be replaced. For apps owned
+  by root or another user, the primary action is export instead. macOS may
+  ask for App Management access. There is no privileged fallback.
+- Exchanging an entire bundle can cause macOS to change its root MAC label.
+  For labelled roots the app therefore swaps only the `Contents` directories,
+  and only if each wrapper contains exactly that directory. The installed
+  wrapper keeps its identity; the complete app in Trash has the cloned
+  wrapper and the **original** `Contents`. Neither label is rewritten by the
+  tool. The journal and receipt also identify the exchanged directories.
+- A status-time change before the exchange stops the operation. After the
+  exchange, if only a status time changed, the app checks the affected
+  entry's bytes or link target and ACLs and attributes against digests
+  recorded during comparison. A changed security label is not ignored.
 - After rechecking the published application, the original goes to Trash.
   **Space is not reclaimed while Trash still holds the original blocks.**
   Launch and check the compressed app before discarding its old version.
@@ -70,7 +83,9 @@ original identity after rollback, and preservation of ACLs and extended attribut
   A hidden `.apfs-export-*` is private copy staging, not the installed app.
 - **压缩记录 → 复查留存** rechecks compressed flags, file identities,
   modification times, sizes and allocated blocks against that operation.
-  An unmatched file is unconfirmed, not necessarily decompressed. Records
+  A still-compressed file with fewer blocks than recorded retains credit
+  for the original saving only. An unmatched file is unconfirmed, not
+  necessarily decompressed. Records
   are binary property lists under
   `~/Library/Application Support/APFS Compact/Receipts/`; they contain
   the root path and per-file identifiers and measurements, not file contents.

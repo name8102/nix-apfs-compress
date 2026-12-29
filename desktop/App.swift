@@ -147,6 +147,8 @@ struct WorkspaceView: View {
                             Text(item.name).lineLimit(1).truncationMode(.middle)
                             if item.failure != nil {
                                 Text("无法访问").foregroundStyle(.orange).font(.caption)
+                            } else if item.replacementRestriction != nil {
+                                Text("仅可导出副本").font(.caption).foregroundStyle(.secondary)
                             } else {
                                 Text(item.app ? (item.version.isEmpty ? "应用程序" : item.version) : item.path)
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -170,7 +172,9 @@ struct WorkspaceView: View {
             .contextMenu(forSelectionType: String.self) { ids in
                 if let id = ids.first, let item = objects.first(where: { $0.id == id }) {
                     if item.app {
-                        Button("压缩应用…") { model.pending = item }.disabled(model.busy)
+                        if item.replacementRestriction == nil {
+                            Button("压缩应用…") { model.pending = item }.disabled(model.busy)
+                        }
                         Button("导出压缩副本…") { model.apply(item, export: true) }.disabled(model.busy)
                     }
                     Button("只读试压") { model.scan(item, estimate: true) }.disabled(model.busy)
@@ -181,7 +185,8 @@ struct WorkspaceView: View {
                 }
             } primaryAction: { ids in
                 if !model.busy, let item = objects.first(where: { ids.contains($0.id) }) {
-                    if item.app { model.pending = item }
+                    if item.replacementRestriction != nil { model.apply(item, export: true) }
+                    else if item.app { model.pending = item }
                     else { model.scan(item, estimate: true) }
                 }
             }
@@ -248,7 +253,7 @@ struct WorkspaceView: View {
                     Button("复查留存") { model.check(entry) }.disabled(model.busy)
                 }.padding(.vertical, 10)
             }.safeAreaInset(edge: .bottom) {
-                Text("只计入仍具有相同文件身份、大小、修改时间、分配量和压缩标志的文件。未核实不等于已损失。")
+                Text("只计入仍压缩、身份与大小及修改时间不变、分配量未增加的文件。留存收益不超过原记录。")
                     .font(.callout).foregroundStyle(.secondary).padding()
             }
         }
@@ -366,22 +371,24 @@ struct Inspector: View {
     var actions: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                if item.app {
+                if item.replacementRestriction != nil {
+                    Button("导出压缩副本…") { model.apply(item, export: true) }.buttonStyle(.borderedProminent)
+                } else if item.app {
                     Button("压缩应用…") { model.pending = item }.buttonStyle(.borderedProminent)
                 }
                 Button(item.scan?.plan == nil ? "只读试压" : "重新试压") { model.scan(item, estimate: true) }
                     .help("实际编码，不写回文件（⌘R）")
-                if item.app {
+                if item.app && item.replacementRestriction == nil {
                     Menu {
                         Button("导出压缩副本…") { model.apply(item, export: true) }
                     } label: { Image(systemName: "ellipsis") }
                     .menuStyle(.borderlessButton).fixedSize().help("更多操作")
-                } else if let scan = item.scan, scan.plan != nil, scan.report.saving > 0, scan.report.canWrite {
+                } else if !item.app, let scan = item.scan, scan.plan != nil, scan.report.saving > 0, scan.report.canWrite {
                     Button("压缩…") { model.pending = item }.buttonStyle(.borderedProminent)
                 }
             }.disabled(model.busy)
-            Text(item.app ? "自动试压，校验通过后原路径替换。原件移入废纸篓。" :
-                    "单文件至少节省 10%。快照和共享块会影响实际释放量。")
+            Text(item.replacementRestriction ?? (item.app ? "自动试压，校验通过后原路径替换。原件移入废纸篓。" :
+                    "单文件至少节省 10%。快照和共享块会影响实际释放量。"))
                 .foregroundStyle(.secondary).font(.caption)
             if item.scan?.plan != nil && item.snapshots == nil {
                 Text("未核实此卷的快照状态。").font(.caption).foregroundStyle(.secondary)

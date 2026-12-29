@@ -12,6 +12,8 @@ typedef struct {
     bool canWrite, bundle;
     int32_t device;
     uint64_t rootID;
+    // Nonzero only when comparison selected the Contents exchange boundary.
+    uint64_t originalContents, compressedContents;
     char mount[1024];
     char failure[1024];
 } ACReport;
@@ -35,7 +37,7 @@ bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy, bool in
               ACProgress progress, ACMarker marker);
 
 // Compare a staged app and recheck both inode trees on each side of a swap.
-bool ac_compare(const char *path, const char *copy, ACPlan *plan, ACReport *r);
+bool ac_compare(const char *path, const char *copy, ACPlan *plan, bool preserveRoot, ACReport *r);
 typedef enum { ACBefore, ACExchanged, ACRestored } ACPosition;
 bool ac_recheck(const char *path, const char *copy, const ACPlan *plan, ACPosition position, ACReport *r);
 
