@@ -286,12 +286,15 @@ final class Browser: ObservableObject {
     func apply(_ batch: Batch) {
         guard !busy, !batch.ready.isEmpty else { return }
         let count = batch.ready.count
-        run("正在压缩", write: true) { [self] progress in
-            if batch.selected.count == 1 { try await single(batch.selected[0], progress: progress); return }
-            let session = Admin.Session(batch.requests, batch: true)
+        run(batch.admins > 0 ? "等待系统授权" : "正在压缩", write: true) { [self] progress in
+            let session = try await Task.detached(priority: .userInitiated) { try batch.authorize() }.value
+            if !session.batch {
+                try await single(batch.selected[0], session: session, progress: progress)
+                return
+            }
             let result = await batch.execute(stop: { self.stopping }) { item, offset in
                 self.canStopQueue = offset < count - 1
-                return try await self.process(item, batch: session, prefix: "\(offset + 1)/\(count) · ", progress: progress)
+                return try await self.process(item, session: session, prefix: "\(offset + 1)/\(count) · ", progress: progress)
             }
             await Task.detached { session.close() }.value
             batchResult = result
@@ -301,16 +304,18 @@ final class Browser: ObservableObject {
         }
     }
 
-    private func single(_ item: Target, folder: URL? = nil, progress: @escaping ACProgress) async throws {
-        let (record, warning) = try await process(item, folder: folder, prefix: "", progress: progress)
+    private func single(_ item: Target, folder: URL? = nil, session: Admin.Session? = nil,
+                        progress: @escaping ACProgress) async throws {
+        let (record, warning) = try await process(item, folder: folder, session: session, prefix: "", progress: progress)
         notice = item.name + (record.copy ? " · 副本节省 " : " · 节省 ") + bytes(record.saving)
+        if let source = record.sourceSignature, source != .valid { notice += " · " + source.label }
         if item.app && !record.copy { notice += " · 原件已移入废纸篓" }
         if let warning { message = warning }
         if record.copy { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.path)]) }
         reconcileSelection()
     }
 
-    private func process(_ item: Target, folder: URL? = nil, batch: Admin.Session? = nil, prefix: String,
+    private func process(_ item: Target, folder: URL? = nil, session: Admin.Session? = nil, prefix: String,
                          progress: @escaping ACProgress) async throws -> (Receipt, String?) {
         let current = token
         phase = prefix + item.name
@@ -323,7 +328,7 @@ final class Browser: ObservableObject {
             }
         }
         let (record, warning, refreshed) = try await Task.detached(priority: .userInitiated) {
-            let result = try Service.compress(item, exportTo: folder, batch: batch, progress: progress, phase: update)
+            let result = try Service.compress(item, exportTo: folder, session: session, progress: progress, phase: update)
             var issues = [result.warning].compactMap { $0 }
             do { try result.receipt.save() }
             catch { issues.append("记录保存失败：" + error.localizedDescription) }

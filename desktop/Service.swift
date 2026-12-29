@@ -49,6 +49,7 @@ struct Receipt: Codable, Identifiable {
     var contentsID: UInt64?
     var originalInTrash: String?
     var beforeBytes: Int64?
+    var sourceSignature: SourceSignature?
     var skipped: Int64 = 0
     var entries = [Mark: Int64]()
     var saving: Int64 { entries.values.reduce(0, +) }
@@ -114,10 +115,12 @@ enum Service {
     }
 
     static func output(_ tool: String, _ arguments: [String]) throws -> Data {
-        try launch(tool, arguments)()
+        let result = try launch(tool, arguments)()
+        guard result.status == 0 else { throw Problem(String(decoding: result.data.prefix(500), as: UTF8.self)) }
+        return result.data
     }
 
-    private static func launch(_ tool: String, _ arguments: [String]) throws -> () throws -> Data {
+    private static func launch(_ tool: String, _ arguments: [String]) throws -> () throws -> (status: Int32, data: Data) {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
@@ -129,10 +132,8 @@ enum Service {
         return {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                throw Problem(String(decoding: data.prefix(500), as: UTF8.self))
-            }
-            return data
+            guard process.terminationReason == .exit else { throw Problem("系统检查意外终止。") }
+            return (process.terminationStatus, data)
         }
     }
 
@@ -218,19 +219,21 @@ enum Service {
         }
     }
 
-    static func beginSignatureCheck(_ path: String) throws -> () throws -> Void {
+    static func beginSignatureCheck(_ path: String) throws -> () throws -> SignatureState {
         let wait = try launch("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", path])
         return {
-            do { _ = try wait() }
-            catch { throw Problem("签名校验失败。\n" + error.localizedDescription) }
+            let result = try wait()
+            if result.status == 0 { return .valid }
+            guard result.status == 1 else { throw Problem("签名检查未正常完成。") }
+            return try SignatureState.diagnose(path)
         }
     }
 
-    static func verify(_ path: String) throws {
-        try beginSignatureCheck(path)()
+    static func verify(_ path: String, matching original: SignatureState = .valid) throws {
+        try original.requireMatch(beginSignatureCheck(path)())
     }
 
-    // Reject unsupported signers before prompting. The privileged worker
+    // Reject unsupported signers before requesting work. The privileged worker
     // independently checks the full bundle before touching any of its files.
     static func preflightDeveloperID(_ path: String) throws {
         do {
@@ -266,7 +269,7 @@ enum Service {
         return nil
     }
 
-    static func compressApp(_ source: String, cached: Scan?, exportTo: URL? = nil, batch: Admin.Session? = nil,
+    static func compressApp(_ source: String, cached: Scan?, exportTo: URL? = nil, session: Admin.Session? = nil,
                             progress: @escaping ACProgress = { _, _ in true },
                             phase: @escaping (String) -> Void = { _ in },
                             recycle: (URL) throws -> URL? = Replacement.trash) throws -> Outcome {
@@ -285,25 +288,28 @@ enum Service {
             if let reason = replacementRestriction(url, owner: original.st_uid) { throw Problem(reason) }
         }
         let prepared: Scan
-        if let cached, cached.plan != nil, batch == nil { prepared = cached }
+        if let cached, cached.plan != nil, session?.batch != true { prepared = cached }
         else {
             phase("检查文件")
             prepared = try scan(source, policy: Policy(), progress: progress)
         }
         guard prepared.report.rootID == original.st_ino, prepared.report.device == original.st_dev,
               prepared.report.bundle, prepared.report.errors == 0 else { throw Problem("应用已变化或有文件无法读取。") }
-        if batch != nil && prepared.report.compressed > 0 { throw AlreadyCompressed() }
+        if session?.batch == true && prepared.report.compressed > 0 { throw AlreadyCompressed() }
         guard prepared.report.candidates > 0 else { throw NoSavings() }
         if exportTo == nil {
             phase("检查应用占用")
             try requireIdle(source, scan: prepared)
-            if original.st_uid == 0 { return try Admin.compress(url, scan: prepared, session: batch, phase: phase) }
+            if original.st_uid == 0 {
+                guard let session else { throw AuthorizationStopped(timeout: false) }
+                return try Admin.compress(url, scan: prepared, session: session, phase: phase)
+            }
         }
         return try apply(source, scan: prepared, destination: exportTo.map(Destination.export) ?? .replaceApp,
                          progress: progress, phase: phase, recycle: recycle)
     }
 
-    static func compress(_ item: Target, exportTo: URL? = nil, batch: Admin.Session? = nil,
+    static func compress(_ item: Target, exportTo: URL? = nil, session: Admin.Session? = nil,
                          progress: @escaping ACProgress = { _, _ in true },
                          phase: @escaping (String) -> Void = { _ in }) throws -> Outcome {
         if item.app {
@@ -311,7 +317,7 @@ enum Service {
             if exportTo == nil && (lstat(item.path, &st) != 0 || (st.st_uid == 0) != item.needsAdministrator) {
                 throw Problem("应用属主已变更，请刷新列表。")
             }
-            return try compressApp(item.path, cached: item.scan, exportTo: exportTo, batch: batch, progress: progress, phase: phase)
+            return try compressApp(item.path, cached: item.scan, exportTo: exportTo, session: session, progress: progress, phase: phase)
         }
         phase("检查文件")
         let plan = try scan(item.path, policy: item.policy, progress: progress)
@@ -383,29 +389,45 @@ enum Service {
         let ok = ac_apply(source, plan.ptr, copy, installing, &r, progress) { ino, size, sec, ns, blocks, saving in
             receipt.entries[Mark(inode: ino, size: size, seconds: sec, nanos: ns, blocks: blocks)] = saving
         }
-        try signature?()
+        let original = try signature?()
+        receipt.sourceSignature = original?.status
         if !ok && (copy != nil || receipt.entries.isEmpty) { throw Problem(r.errorText) }
         guard !receipt.entries.isEmpty else {
             throw NoSavings()
         }
-        if let copy {
-            if installing {
+        if let copy, let original {
+            // An existing defect is evidence, never permission to bypass
+            // verification. Even exports then require two fully user-owned
+            // trees, matching bytes, links, ACLs, xattrs and file identities.
+            if installing || original != .valid {
                 phase("比对全部文件、权限和安全标签")
-                let preserve = try Replacement.preserveRoot(source)
+                if !installing {
+                    var owner = stat()
+                    guard lstat(source, &owner) == 0, owner.st_uid == geteuid() else {
+                        throw Problem("非本人所有的应用必须通过严格签名校验。")
+                    }
+                }
+                let preserve = try installing && Replacement.preserveRoot(source)
                 guard r.errors == 0, ac_compare(source, copy, plan.ptr, preserve, &r) else {
                     throw Problem(r.errorText.isEmpty ? "副本有文件无法读取，原应用未动。" : r.errorText)
                 }
+            }
+            if installing {
                 try requireIdle(source, scan: scan)
                 phase("原路径替换并复核")
                 let exchange = Replacement(source: source, backup: copy, originalID: scan.report.rootID, report: r)
                 receipt.contentsID = exchange.contents?.compressed
                 r.rootID = exchange.installedID
-                receipt.originalInTrash = try exchange.exchange(plan: plan, canDiscard: &canDiscard, recycle: recycle)
+                receipt.originalInTrash = try exchange.exchange(plan: plan, signature: original, canDiscard: &canDiscard, recycle: recycle)
             } else {
-                // Exports have neither a full tree comparison nor a rollback
-                // boundary at the destination. Verify before publishing.
                 phase("校验副本签名")
-                try verify(copy)
+                try verify(copy, matching: original)
+                if original != .valid {
+                    var guardReport = ACReport()
+                    guard ac_recheck(source, copy, plan.ptr, ACBefore, &guardReport) else {
+                        throw Problem(guardReport.errorText)
+                    }
+                }
                 guard renamex_np(copy, destination, UInt32(RENAME_EXCL)) == 0 else {
                     throw Problem("导出失败：\(String(cString: strerror(errno)))")
                 }

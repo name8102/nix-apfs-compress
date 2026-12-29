@@ -95,6 +95,44 @@ struct Smoke {
         print("Published signature: rolled back despite matching bytes and metadata")
     }
 
+    static func checkSourceSignatures(_ bundle: URL, _ work: URL) throws {
+        let fm = FileManager.default
+        let finder = work.appendingPathComponent("Finder.app")
+        let plain = work.appendingPathComponent("Unsigned.app")
+        for target in [finder, plain] { try fm.copyItem(at: bundle, to: target) }
+        _ = try Service.output("/usr/bin/codesign", ["--remove-signature", plain.path])
+        let info = finder.appendingPathComponent("Contents/Resources/part-1")
+        let value = "00000000000000000000ffffffff000000000000000000000000000000000000"
+        _ = try Service.output("/usr/bin/xattr", ["-wx", "com.apple.FinderInfo", value, info.path])
+        let strict = try Service.beginSignatureCheck(bundle.path)()
+        let attached = try Service.beginSignatureCheck(finder.path)()
+        let unsigned = try Service.beginSignatureCheck(plain.path)()
+        try expect(strict == .valid && attached.status == .sideband && unsigned.status == .unsigned, "source classification")
+        do {
+            try strict.requireMatch(attached)
+            throw Problem("valid-to-sideband regression accepted")
+        } catch let p as Problem where p.message.contains("签名校验失败") {}
+        for (item, status) in [(finder, attached), (plain, unsigned)] {
+            let backup = work.appendingPathComponent("Old-" + item.lastPathComponent)
+            let result = try Service.compressApp(item.path, cached: nil, session: Admin.Session([], batch: true),
+                                                recycle: { old in try fm.moveItem(at: old, to: backup); return backup })
+            try expect(result.receipt.sourceSignature == status.status && result.receipt.saving > 0, "source status omitted")
+            try Service.verify(item.path, matching: status)
+            try Service.verify(backup.path, matching: status)
+            let store = work.appendingPathComponent("SignatureReceipts")
+            try result.receipt.save(in: store)
+            try expect(Receipt.load(from: store).contains { $0.sourceSignature == status.status }, "lost source status")
+        }
+        let finderInfo = try Service.output("/usr/bin/xattr", ["-px", "com.apple.FinderInfo", info.path])
+        try expect(String(decoding: finderInfo, as: UTF8.self).filter(\.isHexDigit).lowercased() == value, "removed FinderInfo")
+        try Data("changed".utf8).write(to: finder.appendingPathComponent("Contents/Resources/part-3"))
+        do {
+            try Service.verify(finder.path, matching: attached)
+            throw Problem("FinderInfo masked changed resource")
+        } catch let p as Problem where p.message.contains("签名校验失败") {}
+        print("Baseline: unsigned and FinderInfo retained, newly damaged signatures rejected")
+    }
+
     static func checkContentsExchange(_ source: URL, _ candidate: URL) throws {
         let original = try Service.scan(source.path, policy: Policy())
         let plan = original.plan!
@@ -203,12 +241,13 @@ struct Smoke {
         var stale = existing
         stale.scan?.report.compressed = 0
         do {
-            _ = try Service.compress(stale, batch: Admin.Session([], batch: true))
+            _ = try Service.compress(stale, session: Admin.Session([], batch: true))
             throw Problem("stale batch selection not skipped")
         } catch is AlreadyCompressed {}
         existing.needsAdministrator = true
         let mixed = Batch(selected: [existing, items[0]])
         try expect(mixed.admins == 0 && mixed.ready.count == 1 && mixed.requests.isEmpty, "skip before authorization")
+        _ = try mixed.authorize() // no admin work: must not start a worker
         let skipped = await mixed.execute(stop: { false }) { item, offset in
             try expect(!item.app && offset == 0, "compressed app counted in queue")
             throw NoSavings()
@@ -429,22 +468,33 @@ struct Smoke {
                    "extended attribute not preserved")
         _ = try Service.output(installed.appendingPathComponent("Contents/MacOS/Fixture").path, [])
         print("Application exchange: busy rejection, rollback, preservation and launch verified")
+        try expect(replacement.receipt.sourceSignature == .valid, "valid original not recorded")
+        try checkSourceSignatures(bundle, work)
         try different.write(to: bundle.appendingPathComponent("Contents/Resources/resource.dat"))
+        let damaged = try Service.beginSignatureCheck(bundle.path)()
+        try expect(damaged.status == .resources, "missing resource defect")
+        try checkPublishedSignatureFailure(bundle, work.appendingPathComponent("InvalidCopy.app"))
         let invalid = work.appendingPathComponent("invalid")
         try fm.createDirectory(at: invalid, withIntermediateDirectories: false)
+        let damagedPlan = try Service.scan(bundle.path, policy: policy)
+        let copy = try Service.apply(bundle.path, scan: damagedPlan, destination: .export(invalid))
+        try expect(copy.receipt.sourceSignature == .resources, "invalid export not flagged")
+        try Service.verify(copy.receipt.path, matching: damaged)
+        try Data("extra".utf8).write(to: invalid.appendingPathComponent(bundle.lastPathComponent + "/Contents/Resources/part-4"))
         do {
-            _ = try Service.apply(bundle.path, scan: original, destination: .export(invalid))
-            throw Problem("invalid app signature accepted")
+            try Service.verify(copy.receipt.path, matching: damaged)
+            throw Problem("different resource damage accepted")
         } catch let p as Problem where p.message.contains("签名校验失败") {}
-        try expect(try fm.contentsOfDirectory(atPath: invalid.path).isEmpty, "invalid export left staging")
-        do {
-            _ = try Service.compressApp(bundle.path, cached: original, recycle: { _ in fatalError() })
-            throw Problem("invalid app replaced")
-        } catch let p as Problem where p.message.contains("签名校验失败") {}
-        try expect(try Service.scan(bundle.path).report.rootID == original.report.rootID, "invalid original moved")
+        let old = work.appendingPathComponent("DamagedOriginal.app")
+        let preserved = try Service.compressApp(bundle.path, cached: nil, recycle: { url in
+            try fm.moveItem(at: url, to: old)
+            return old
+        })
+        try expect(preserved.receipt.sourceSignature == .resources, "invalid source not flagged")
+        try Service.verify(bundle.path, matching: damaged)
+        try Service.verify(old.path, matching: damaged)
         try expect(try !fm.contentsOfDirectory(atPath: work.path).contains { $0.hasPrefix(".apfs-exchange-") },
-                   "invalid replacement left staging")
-        try checkPublishedSignatureFailure(bundle, work.appendingPathComponent("InvalidCopy.app"))
+                   "replacement left staging")
         print("Signed app: verified \(exported.receipt.saving) bytes, copy launched")
         let history = ac_activity(tree.path) { true }
         try expect(!history.complete, "cancelled replay")

@@ -79,7 +79,7 @@ struct Replacement: Codable {
         return identity(from, swapped ? compressedID : originalID) && identity(to, swapped ? originalID : compressedID)
     }
 
-    func exchange(plan: Plan, canDiscard: inout Bool, recycle: (URL) throws -> URL?) throws -> String? {
+    func exchange(plan: Plan, signature: SignatureState = .valid, canDiscard: inout Bool, recycle: (URL) throws -> URL?) throws -> String? {
         let fm = FileManager.default
         let log = Self.folder.appendingPathComponent(UUID().uuidString + ".plist")
         try fm.createDirectory(at: Self.folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -99,10 +99,14 @@ struct Replacement: Codable {
         do {
             guard identities(swapped: true) else { throw Problem("交换后的应用身份异常") }
             let finishSignature = try Service.beginSignatureCheck(source)
-            let unchanged = ac_recheck(source, backup, plan.ptr, ACExchanged, &errorReport)
-            // Never move either tree while codesign is still reading it.
-            try finishSignature()
-            guard unchanged else { throw Problem(errorReport.errorText) }
+            // A known bad signature cannot attest to all the files. Finish
+            // diagnostics first in that case, then recheck both entire trees.
+            // For a valid original the two independent checks still overlap.
+            let checked = signature == .valid ? ac_recheck(source, backup, plan.ptr, ACExchanged, &errorReport) : nil
+            try signature.requireMatch(finishSignature())
+            guard checked ?? ac_recheck(source, backup, plan.ptr, ACExchanged, &errorReport) else {
+                throw Problem(errorReport.errorText)
+            }
             guard identities(swapped: true) else { throw Problem("复核期间应用身份发生变化") }
             return try recycle(URL(fileURLWithPath: backup))?.path
         } catch {

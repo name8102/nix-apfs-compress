@@ -6,7 +6,7 @@
 
 [English](README.md) · [实现原理](docs/nix35.md) · [性能实测](docs/benchmarks.md) · [操作指南](docs/usage.zh-CN.md)
 
-想用图形界面分析任意目录、压缩静态文件或直接压缩已安装的签名应用？试试独立的 [APFS Compact](desktop/README.md)，不需要安装 Nix。
+想用图形界面分析任意目录、压缩静态文件或直接压缩已安装的应用？试试独立的 [APFS Compact](desktop/README.md)，不需要安装 Nix。
 
 ## 先试压一个包
 

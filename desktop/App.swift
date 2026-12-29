@@ -261,6 +261,9 @@ struct WorkspaceView: View {
                         if !entry.copy && entry.path.lowercased().hasSuffix(".app") {
                             Text("原件在废纸篓中仍占空间").font(.caption).foregroundStyle(.secondary)
                         }
+                        if let status = entry.sourceSignature {
+                            Text(status.label).font(.callout).foregroundStyle(.secondary)
+                        }
                         if entry.skipped > 0 {
                             Text("跳过 \(entry.skipped) 个文件").font(.callout).foregroundStyle(.secondary)
                         }

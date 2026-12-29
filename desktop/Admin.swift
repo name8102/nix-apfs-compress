@@ -32,8 +32,10 @@ enum Admin {
     static func supported(_ url: URL) -> Bool {
         guard url.deletingLastPathComponent().path == "/Applications",
               url.lastPathComponent.hasSuffix(".app"), tool != nil else { return false }
-        var body = stat()
-        return lstat(url.path + "/Contents", &body) == 0 && body.st_mode & S_IFMT == S_IFDIR
+        var root = stat(), body = stat()
+        return lstat(url.path, &root) == 0 && root.st_mode & S_IFMT == S_IFDIR
+            && root.st_uid == 0 && root.st_gid == 0
+            && lstat(url.path + "/Contents", &body) == 0 && body.st_mode & S_IFMT == S_IFDIR
             && body.st_uid == 0 && body.st_gid == 0
     }
 
@@ -57,11 +59,11 @@ enum Admin {
         }
     }
 
-    // Used synchronously by one serial queue. Creating the list does not
-    // prompt: only the first item that passes preflight starts the worker.
+    // One session per confirmed selection. Wait for Ready before starting
+    // even a user-owned item. Only run() can send an index to the worker.
     final class Session {
-        let requests: [Request]
-        private let batch: Bool
+        private let requests: [Request]
+        let batch: Bool
         private var handle: OpaquePointer?
 
         init(_ requests: [Request], batch: Bool) {
@@ -69,18 +71,23 @@ enum Admin {
             self.batch = batch
         }
 
-        func run(_ request: Request, tool: String, phase: (String) -> Void,
-                 event: @escaping (UnsafePointer<CChar>?) -> Void) throws -> Int32 {
-            guard let i = requests.firstIndex(of: request) else { throw Problem("应用已变化，请刷新列表。") }
-            if handle == nil {
-                guard let session = ac_admin_create(tool, batch) else { throw Problem("无法创建授权会话。") }
-                handle = session
-                for entry in requests {
-                    guard ac_admin_add(session, entry.name, entry.device, entry.root, entry.contents) else {
-                        throw RecoveryRequired("授权清单过长，请拆分批次。")
-                    }
+        func authorize() throws {
+            guard !requests.isEmpty else { return }
+            guard handle == nil, let tool, trustedLocation(tool) else { throw Problem("未找到匹配的只读管理员工具。") }
+            guard let session = ac_admin_create(tool, batch) else { throw Problem("无法创建授权会话。") }
+            handle = session
+            for entry in requests {
+                guard ac_admin_add(session, entry.name, entry.device, entry.root, entry.contents) else {
+                    throw Problem("授权清单过长，请拆分批次。")
                 }
-                phase("等待系统授权")
+            }
+            let rc = ac_admin_start(session)
+            guard rc == 1 else { throw AuthorizationStopped(timeout: rc == -2) }
+        }
+
+        func run(_ request: Request, event: @escaping (UnsafePointer<CChar>?) -> Void) throws -> Int32 {
+            guard let handle, let i = requests.firstIndex(of: request) else {
+                throw Problem("应用已变化，请刷新列表。")
             }
             return ac_admin_run(handle, UInt32(i + 1), event)
         }
@@ -126,8 +133,7 @@ enum Admin {
         }
     }
 
-    static func compress(_ url: URL, scan: Scan, session: Session?, phase: @escaping (String) -> Void) throws -> Service.Outcome {
-        guard let tool, supported(url), trustedLocation(tool) else { throw Problem("未找到匹配的只读管理员工具。") }
+    static func compress(_ url: URL, scan: Scan, session: Session, phase: @escaping (String) -> Void) throws -> Service.Outcome {
         let path = url.path
         let r = scan.report
         guard let request = Request(url, r) else {
@@ -138,8 +144,7 @@ enum Admin {
         let log = Replacement.folder.appendingPathComponent(output.receipt.id.uuidString + ".plist")
         try FileManager.default.createDirectory(at: Replacement.folder, withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
-        let channel = session ?? Session([request], batch: false)
-        let rc = try channel.run(request, tool: tool, phase: phase) { bytes in
+        let rc = try session.run(request) { bytes in
             guard let bytes, var line = String(validatingCString: bytes), line.last == "\n" else {
                 output.invalid = true
                 return
@@ -162,7 +167,6 @@ enum Admin {
         let stage = output.stage
         let pending = stage.map { FileManager.default.fileExists(atPath: $0) } ?? false
         if !pending { try? FileManager.default.removeItem(at: log) }
-        guard rc >= 0 else { throw AuthorizationStopped(timeout: rc == -2) }
         if let error = output.error, rc == 1 && !output.invalid {
             if pending { throw RecoveryRequired(error.localizedDescription) }
             throw error
@@ -178,6 +182,7 @@ enum Admin {
                 && st.st_uid == 0 && st.st_gid == 0 && st.st_mode & S_IFMT == S_IFDIR
         }
         record.beforeBytes = r.allocated
+        record.sourceSignature = .valid
         record.skipped = max(0, r.candidates - Int64(record.entries.count))
         let confirmed = matches(path, r.rootID) && matches(path + "/Contents", body)
             && matches(backup, id) && matches(backup + "/Contents", request.contents)

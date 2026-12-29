@@ -6,7 +6,7 @@
 
 [中文说明](README.zh-CN.md) · [How it works](docs/benchmarks.md#path-through-the-system) · [Benchmarks](docs/benchmarks.md) · [Maintenance](docs/usage.md)
 
-For a standalone Mac app to analyze folders, compact cold files and compress signed apps in place, see [APFS Compact](desktop/README.md). No Nix installation required.
+For a standalone Mac app to analyze folders, compact cold files and compress installed apps in place, see [APFS Compact](desktop/README.md). No Nix installation required.
 
 ## Try it on one package
 

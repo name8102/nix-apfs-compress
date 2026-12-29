@@ -97,6 +97,13 @@ struct Batch: Identifiable {
     var ready: [Target] { selected.filter { skipReason($0) == nil } }
     var admins: Int { ready.filter(\.needsAdministrator).count }
 
+    func authorize() throws -> Admin.Session {
+        guard requests.count == admins else { throw Problem("应用已变化，请刷新列表。") }
+        let session = Admin.Session(requests, batch: selected.count > 1)
+        try session.authorize()
+        return session
+    }
+
     struct Entry: Identifiable {
         let item: Target
         let receipt: Receipt?

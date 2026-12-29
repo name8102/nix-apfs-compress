@@ -30,7 +30,7 @@ mkdir -p "$out/once"
 /usr/bin/clang++ "${flags[@]}" -c desktop/AdminLaunch.cc -o "$out/AdminLaunch.o"
 /usr/bin/clang++ "${flags[@]}" -c desktop/Engine.cc -o "$out/Engine.o"
 /usr/bin/clang++ "${flags[@]}" -fobjc-arc -c desktop/Activity.mm -o "$out/Activity.o"
-swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Batch.swift desktop/Discovery.swift desktop/Replacement.swift desktop/Admin.swift
+swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Signature.swift desktop/Batch.swift desktop/Discovery.swift desktop/Replacement.swift desktop/Admin.swift
        "$out/Engine.o" "$out/Activity.o" "$out/AdminLaunch.o" -lc++ -lcompression -lz -lsqlite3 -framework CoreServices)
 if [[ "${1:-}" == test ]]; then
     if "$once" single Fixture.app 1 2 3 >/dev/null; then

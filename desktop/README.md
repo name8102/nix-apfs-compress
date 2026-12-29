@@ -57,8 +57,8 @@ Without a trusted, root-owned binary the action is export only. Never run the
 GUI or a helper in a writable build directory as root.
 
 This option requires local administrator access and a system authorization
-dialog already configured for `sudo` (e.g. Touch ID). After checking eligibility,
-**授权并压缩** uses a fresh `sudo -k` invocation on a private terminal.
+dialog already configured for `sudo` (e.g. Touch ID). **授权并压缩** uses a fresh
+`sudo -k` invocation on a private terminal as soon as you confirm.
 A terminal password prompt, cancellation or timeout stops the attempt. It
 does not change PAM or install a sudoers rule.
 The worker starts with a fixed list of app names and their volume, wrapper
@@ -95,8 +95,10 @@ estimate today's savings.
 
 Use ⌘/⇧ to select multiple rows, or filter and choose **全选**. **批量压缩…**
 shows the exact queue, exclusions and directory policies before one
-confirmation. The first eligible administrator-owned app triggers one
-authorization for the batch. The worker exits when finished or stopped.
+confirmation. If the queue includes administrator-owned apps, authorization
+happens once, **before the first item**, including user-owned apps or folders.
+Cancellation or timeout leaves the whole queue untouched. The worker exits
+when finished or stopped. A queue without admin work never prompts.
 Multi-selection skips apps already marked **已压缩**, even if only some files
 are compressed. Select one app to retry it. Directories still process eligible
 uncompressed files. Overlapping writable roots must be selected separately.
@@ -132,7 +134,7 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   Cask links and package receipts are provenance hints, not continuous history.
 - **压缩应用…** (or double-click a bundle) asks once. Quit the application
   and its helpers first. The app checks occupancy and prepares a sibling
-  APFS clone for user-owned applications. It verifies the original signature and
+  APFS clone for user-owned applications. It checks the original signature and
   compares every file, symlink, owner, group, mode, ACL and visible attribute
   before swapping the two directories at the original path. Quarantine and
   MAC labels must match. macOS can assign a different provenance token to
@@ -141,6 +143,16 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   some bookmarks or grants may need renewal. Ordinary replacement requires
   a user-owned bundle with a writable parent. macOS may ask for App Management
   access.
+- A valid signature must still pass strict verification after compression.
+  For an entirely user-owned tree, a known pre-existing defect (e.g. an
+  unsigned component, unsealed files or Finder metadata) need not prevent
+  a byte-preserving replacement. [Signature checks](Signature.swift) compare
+  the original and published status, including reported component and resource
+  paths. A sideband failure also triggers a separate content check. Unknown
+  errors stop the operation. The original status appears in results and new
+  receipts; this neither repairs signatures nor establishes trust. Exports
+  with such defects also require the full tree comparison before publication.
+  The administrator worker never accepts this exception.
 - The encoder checks the 10% saving threshold in memory before creating
   a per-file temporary clone or output file. It reuses the encoded bytes,
   retaining at most 192 MiB of multi-block output per large-file stream
@@ -171,7 +183,8 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   entry's bytes or link target and ACLs and attributes against digests
   recorded during comparison. A changed security label is not ignored.
 - After the swap, the new app is visible at its installation path while
-  signature verification runs alongside the file checks on both trees.
+  signature verification runs alongside the file checks on both trees for
+  valid signatures. For pre-existing defects the file checks run last.
   Keep the app closed until both checks finish. Only if both pass and the
   identities still match does the original go to Trash.
   **Space is not reclaimed while Trash still holds the original blocks.**

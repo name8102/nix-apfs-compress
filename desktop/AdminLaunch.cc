@@ -19,6 +19,7 @@ struct ACAdminSession {
     int terminal = -1;
     FILE *stream = nullptr;
     unsigned count = 0, last = 0;
+    bool started = false, ready = false;
 
     ~ACAdminSession()
     {
@@ -81,24 +82,27 @@ void ac_admin_close(ACAdminSession *session) { delete session; }
 
 bool ac_admin_add(ACAdminSession *session, const char *name, int32_t device, uint64_t root, uint64_t contents)
 {
-    if (session->pid != -1 || session->last || session->count >= 512) return false;
+    if (session->started || session->count >= 512) return false;
     auto &args = session->args;
     args.insert(args.end(), {name, std::to_string(device), std::to_string(root), std::to_string(contents)});
     ++session->count;
     return true;
 }
 
+int ac_admin_start(ACAdminSession *session)
+{
+    if (session->started || !session->count) return 0;
+    session->started = true;
+    int rc = session->start();
+    session->ready = rc == 1;
+    return rc;
+}
+
 int ac_admin_run(ACAdminSession *session, unsigned index, void (^event)(const char *line))
 {
-    if (index <= session->last || index > session->count) return 0;
-    const bool first = !session->last;
+    if (!session->ready || index <= session->last || index > session->count) return 0;
     session->last = index;
-    if (first) {
-        auto rc = session->start();
-        if (rc != 1) return rc;
-    }
     auto stream = session->stream;
-    if (!stream) return 0;
     auto command = std::to_string(index) + "\n";
     auto done = "D " + command;
     if (::send(::fileno(stream), command.data(), command.size(), 0) != ssize_t(command.size())) return 0;

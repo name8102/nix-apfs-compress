@@ -171,7 +171,7 @@ struct Confirmation: View {
                 if !item.app { Text(action(item)).foregroundStyle(.secondary) }
             }
             if batch.admins > 0 {
-                Label(many ? "\(batch.admins) 个应用，一次授权" : "本次需管理员授权", systemImage: "touchid")
+                Label(many ? "\(batch.admins) 个应用，开始前一次授权" : "本次需管理员授权", systemImage: "touchid")
                     .foregroundStyle(.secondary)
             }
             if apps > 0 { Text("请退出应用和更新器。校验后原位替换，原件移入废纸篓。") }
@@ -179,7 +179,7 @@ struct Confirmation: View {
             HStack {
                 Spacer()
                 Button("取消", role: .cancel) { model.pending = nil }.keyboardShortcut(.cancelAction)
-                Button(many ? "开始压缩" : batch.admins > 0 ? "授权并压缩" : apps > 0 ? "压缩并替换" : "确认压缩") {
+                Button(batch.admins > 0 ? "授权并压缩" : many ? "开始压缩" : apps > 0 ? "压缩并替换" : "确认压缩") {
                     model.pending = nil
                     DispatchQueue.main.async { model.apply(batch) }
                 }.buttonStyle(.borderedProminent).disabled(work.isEmpty)
@@ -210,6 +210,9 @@ struct BatchReport: View {
                                 Spacer()
                                 if let record = entry.receipt { Text(bytes(record.saving)).foregroundStyle(.teal) }
                                 if entry.reason != nil { Text(entry.skipped ? "跳过" : "请检查").foregroundStyle(.secondary) }
+                            }
+                            if let status = entry.receipt?.sourceSignature {
+                                Text(status.label).font(.callout).foregroundStyle(.secondary)
                             }
                             if let reason = entry.reason {
                                 Text(reason).font(.callout).textSelection(.enabled)

@@ -51,6 +51,9 @@ typedef struct ACAdminSession ACAdminSession;
 ACAdminSession *ac_admin_create(const char *tool, bool batch);
 void ac_admin_close(ACAdminSession *session);
 bool ac_admin_add(ACAdminSession *session, const char *name, int32_t device, uint64_t root, uint64_t contents);
+// Authenticate and wait for Ready without requesting work. A failed
+// session cannot start a second prompt, even if a caller retries.
+int ac_admin_start(ACAdminSession *session);
 int ac_admin_run(ACAdminSession *session, unsigned index, void (^event)(const char *line));
 ACActivity ac_activity(const char *path, bool (^cancelled)(void));
 
