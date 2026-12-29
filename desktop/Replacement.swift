@@ -1,5 +1,10 @@
 import Foundation
 
+struct RecoveryRequired: LocalizedError {
+    let errorDescription: String?
+    init(_ detail: String) { errorDescription = detail }
+}
+
 // Journal entries are hints for the owner after interruption, never authority
 // to rename or delete anything. Neither side is automatically "cleaned up".
 struct Replacement: Codable {
@@ -101,12 +106,15 @@ struct Replacement: Codable {
                   renamex_np(from, to, UInt32(RENAME_SWAP)) == 0,
                   identities(swapped: false) else {
                 keepLog = true
-                throw Problem("无法确认回退状态，已保留现场。请核对这两个位置：\n\(source)\n\(backup)\n" + error.localizedDescription)
+                throw RecoveryRequired("无法确认回退状态，已保留现场。请核对这两个位置：\n\(source)\n\(backup)\n" + error.localizedDescription)
             }
             // Only a verified, unchanged temporary copy may be discarded.
             canDiscard = ac_recheck(source, backup, plan.ptr, ACRestored, &errorReport)
-            if !canDiscard { keepLog = true }
-            throw Problem("原应用已恢复。" + (canDiscard ? "" : "请检查暂存目录：\(backup)\n") + error.localizedDescription)
+            if !canDiscard {
+                keepLog = true
+                throw RecoveryRequired("原应用已恢复。请检查暂存目录：\(backup)\n" + error.localizedDescription)
+            }
+            throw Problem("原应用已恢复。" + error.localizedDescription)
         }
     }
 }

@@ -62,6 +62,7 @@ enum Admin {
                 receipt.entries[Mark(inode: inode, size: size, seconds: sec, nanos: ns, blocks: blocks)] = saved
             case "T":
                 receipt.originalInTrash = String(line.dropFirst(2))
+            case "N": error = NoSavings()
             case "A": error = Replacement.AppManagementDenied()
             case "E": error = Problem(String(line.dropFirst(2)))
             default: invalid = true
@@ -107,19 +108,22 @@ enum Admin {
         let stage = output.stage
         let pending = stage.map { FileManager.default.fileExists(atPath: $0) } ?? false
         if !pending { try? FileManager.default.removeItem(at: log) }
-        if let error = output.error { throw error }
-        if rc == -2 { throw Problem("授权超时。") }
-        guard rc >= 0 else { throw Problem("授权未完成。") }
+        if let error = output.error {
+            if pending { throw RecoveryRequired(error.localizedDescription) }
+            throw error
+        }
+        guard rc >= 0 else { throw AuthorizationStopped(timeout: rc == -2) }
         var record = output.receipt
         guard !output.invalid, let backup = record.originalInTrash, !record.entries.isEmpty,
               let id = output.backupID, let body = record.contentsID else {
-            throw Problem("未收到完整的替换结果。请检查安装位置、废纸篓" + (pending ? "和暂存目录：" + (stage ?? "") : "。"))
+            throw RecoveryRequired("未收到完整的替换结果。请检查安装位置、废纸篓" + (pending ? "和暂存目录：" + (stage ?? "") : "。"))
         }
         func matches(_ path: String, _ inode: UInt64) -> Bool {
             var st = stat()
             return lstat(path, &st) == 0 && st.st_dev == r.device && st.st_ino == inode
                 && st.st_uid == 0 && st.st_gid == 0 && st.st_mode & S_IFMT == S_IFDIR
         }
+        record.beforeBytes = r.allocated
         record.skipped = max(0, r.candidates - Int64(record.entries.count))
         let confirmed = matches(path, r.rootID) && matches(path + "/Contents", body)
             && matches(backup, id) && matches(backup + "/Contents", original.st_ino)

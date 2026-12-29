@@ -24,8 +24,8 @@ launch, refusal to overwrite an existing export, occupied app rejection,
 both exchange boundaries, rollback identity, and preservation of ACLs and
 extended attributes. It exercises status-time changes with and without real
 changes to bytes or labels, including writes with the original mtime restored.
-It tests passive resource reads and conflicting memory mappings without
-requesting administrator access.
+It tests passive resource reads, conflicting memory mappings, live savings,
+batch failure isolation and cancellation without requesting administrator access.
 
 ### Keeping App Management access across updates
 
@@ -56,8 +56,8 @@ Without a trusted, root-owned binary the action is export only. Never run the
 GUI or a helper in a writable build directory as root.
 
 This option requires local administrator access and a system authorization
-dialog already configured for `sudo` (e.g. Touch ID). After a successful
-preview, **授权并压缩** uses a fresh `sudo -k` invocation on a private terminal.
+dialog already configured for `sudo` (e.g. Touch ID). After checking eligibility,
+**授权并压缩** uses a fresh `sudo -k` invocation on a private terminal.
 A terminal password prompt, cancellation or timeout stops the attempt. It
 does not change PAM or install a sudoers rule.
 The worker receives one app name and its volume, wrapper and Contents
@@ -70,6 +70,35 @@ authentication. If macOS blocks the exchange, allow APFS Compact there,
 relaunch and retry. This setting persists until revoked and an ad hoc rebuild
 may require a new grant. It does not grant administrator privileges.
 
+## Reading the numbers
+
+**已压缩** means at least one regular file currently has the compression flag.
+The inspector shows the file count, not a claim that every file benefits.
+**已节省** measures the current footprint, not a prediction. For each compressed
+file the app rounds its logical size up to the volume's allocation block
+and subtracts its current allocated bytes, with a floor of zero. Ordinary
+sparse files don't contribute. Hard links count once per tree. Estimates do
+not account for physical sharing across clones, snapshots, Trash or separate
+trees.
+
+The percentage is total savings divided by (current allocation + savings)
+for the **whole** item. Filtered lists and selections use the same weighted
+calculation, not an average of percentages. Unscanned items are excluded;
+overlapping roots are counted at the outermost scanned level. Press **⌘R**
+to refresh selected items. History measures individual operations at write
+time; allocations may change afterwards. Past receipts are not summed to
+estimate today's savings.
+
+## Working in batches
+
+Use ⌘/⇧ to select multiple rows, or filter and choose **全选**. **批量压缩…**
+shows the exact queue, exclusions and directory policies before one
+confirmation. Each administrator-owned app still requires its own authorization.
+Overlapping writable roots must be selected separately. Items are processed in
+order. An occupied app doesn't block independent items. Denied authorization,
+an unresolved recovery or a partial write stops the queue. **当前项完成后停止**
+leaves completed items intact. **批量结果** shows per-item outcomes.
+
 ## What each action means
 
 - **应用程序** inventories the immediate application bundles in the system
@@ -77,14 +106,12 @@ may require a new grant. It does not grant administrator privileges.
   directories. Press **⌘O** or drag in a folder to inspect another tree.
   The initial walk reads metadata, not the contents of every candidate.
   Select a large child in the inspector to open it separately.
-- **只读试压** (⌘R) actually encodes eligible files in memory. The default
-  for arbitrary folders is files without write bits, idle for at least 30
-  days, measured from the latest birth, modification or status change.
+- The default for arbitrary folders is files without write bits, idle for at
+  least 30 days, measured from the latest birth, modification or status change.
   Development targets also allow writable files by default. The age and
-  permission policy does not apply to application compression or analysis-only
-  estimates. The threshold is 10% per file. Estimates are not promises:
-  the filesystem can allocate more blocks, labels can prevent replacement,
-  and snapshots or clones can retain storage.
+  write-bit policy does not apply to application compression. The desktop
+  app prepares a metadata-only list and encodes files during the actual
+  operation. It keeps only verified replacements saving at least 10% per file.
 - **查看近期变化** replays up to 14 days of FSEvents for one directory on
   demand, falling back to shorter windows. A missing or interrupted stream
   is unknown. Counts can overlap or be coalesced; clone-only events aren't
@@ -99,8 +126,8 @@ may require a new grant. It does not grant administrator privileges.
   the occupancy check across users before cloning and before publishing.
   Cask links and package receipts are provenance hints, not continuous history.
 - **压缩应用…** (or double-click a bundle) asks once. Quit the application
-  and its helpers first. The app checks occupancy, runs a trial automatically
-  if needed, and prepares a sibling APFS clone. It checks signatures and
+  and its helpers first. The app checks occupancy and prepares a sibling
+  APFS clone for user-owned applications. It checks signatures and
   compares every file, symlink, owner, group, mode, ACL and visible attribute
   before swapping the two directories at the original path. Quarantine and
   MAC labels must match. macOS can assign a different provenance token to

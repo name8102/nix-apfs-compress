@@ -7,7 +7,7 @@ struct CompactApp: App {
     var body: some Scene {
         Window("APFS Compact", id: "main") {
             WorkspaceView(model: model)
-                .frame(minWidth: 980, minHeight: 580)
+                .frame(minWidth: 1050, minHeight: 580)
                 .task { await model.start() }
                 .onChange(of: model.writing) { _, writing in
                     for window in NSApp.windows where window.canBecomeMain {
@@ -15,12 +15,12 @@ struct CompactApp: App {
                     }
                 }
         }
-        .defaultSize(width: 1160, height: 750)
+        .defaultSize(width: 1230, height: 750)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("添加目录…") { model.choose() }.keyboardShortcut("o")
-                Button("试压所选项") { if let item = model.selected { model.scan(item, estimate: true) } }
-                    .keyboardShortcut("r").disabled(model.busy || model.selected == nil)
+                Button("刷新所选") { model.scan(model.selected) }
+                    .keyboardShortcut("r").disabled(model.busy || model.selected.isEmpty)
             }
             CommandGroup(replacing: .appTermination) {
                 Button("退出 APFS Compact") { NSApp.terminate(nil) }
@@ -67,7 +67,7 @@ struct WorkspaceView: View {
                     history
                 } else {
                     HSplitView {
-                        listing.frame(minWidth: 425, idealWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+                        listing.frame(minWidth: 505, idealWidth: 660, maxWidth: .infinity, maxHeight: .infinity)
                         inspector.frame(minWidth: 330, idealWidth: 372, maxWidth: 500, maxHeight: .infinity)
                     }
                 }
@@ -78,11 +78,11 @@ struct WorkspaceView: View {
             .toolbar {
                 ToolbarItemGroup {
                     if model.section != .history {
-                        Button { model.scan(model.visible, estimate: false) } label: {
+                        Button { model.scan(model.visible) } label: {
                             Label("刷新占用", systemImage: "arrow.clockwise")
                         }
                         .disabled(model.busy || model.visible.isEmpty)
-                        .help("重新统计占用，清除试压结果")
+                        .help("刷新当前列表")
                     }
                     Button { model.choose() } label: { Label("添加目录", systemImage: "folder.badge.plus") }
                         .help("选择任意目录（⌘O）")
@@ -90,7 +90,7 @@ struct WorkspaceView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            for url in urls where url.isFileURL { model.open(url) }
+            model.open(urls)
             return !urls.isEmpty
         }
         .alert("APFS Compact", isPresented: Binding(get: { model.message != nil },
@@ -107,10 +107,12 @@ struct WorkspaceView: View {
         } message: {
             Text("原件未动。请在「隐私与安全性 → App 管理」中允许 APFS Compact 后重试。")
         }
-        .sheet(item: $model.pending) { item in confirm(item) }
-        .onChange(of: model.query) { _, _ in
-            if !model.visible.contains(where: { $0.path == model.selection }) { model.selection = model.visible.first?.path }
+        .sheet(item: $model.pending) { Confirmation(model: model, batch: $0) }
+        .sheet(isPresented: $model.showResult) {
+            if let result = model.batchResult { BatchReport(model: model, result: result) }
         }
+        .onChange(of: model.query) { _, _ in model.reconcileSelection() }
+        .onChange(of: model.filter) { _, _ in model.reconcileSelection() }
     }
 
     func sidebar(_ id: SectionID) -> some View {
@@ -130,6 +132,11 @@ struct WorkspaceView: View {
             Spacer()
             if model.busy && !model.writing {
                 Button("停止") { model.stop() }.controlSize(.small)
+            } else if model.canStopQueue {
+                Button(model.stopping ? "正在收尾…" : "当前项完成后停止") { model.stop() }
+                    .disabled(model.stopping).controlSize(.small)
+            } else if !model.busy && model.batchResult != nil {
+                Button("批量结果") { model.showResult = true }.controlSize(.small)
             }
         }
         .font(.callout).padding(.horizontal, 14).frame(height: 36)
@@ -137,74 +144,68 @@ struct WorkspaceView: View {
 
     var listing: some View {
         let objects = model.visible
+        let chosen = model.selected
         return VStack(spacing: 0) {
+            Overview(items: objects)
+            Divider()
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("按名称或路径筛选", text: $model.query).textFieldStyle(.plain)
+                TextField("筛选名称或路径", text: $model.query).textFieldStyle(.plain)
                 if !model.query.isEmpty {
                     Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                 }
+                Picker("状态", selection: $model.filter) {
+                    ForEach(CompressionFilter.allCases, id: \.self) { Text($0.rawValue) }
+                }.labelsHidden().fixedSize().controlSize(.small)
                 Picker("排序", selection: $model.order) {
                     ForEach(Ordering.allCases, id: \.self) { Text($0.rawValue) }
                 }.labelsHidden().fixedSize().controlSize(.small)
             }.padding(.horizontal, 14).frame(height: 44)
             Divider()
             Table(objects, selection: $model.selection) {
-                TableColumn("名称") { item in
-                    HStack(spacing: 9) {
-                        FileIcon(item: item, size: 32)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name).lineLimit(1).truncationMode(.middle)
-                            if item.failure != nil {
-                                Text("无法访问").foregroundStyle(.orange).font(.caption)
-                            } else if item.needsAdministrator {
-                                Label("需要管理员授权", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
-                            } else if item.replacementRestriction != nil {
-                                Text("仅可导出副本").font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Text(item.app ? (item.version.isEmpty ? "应用程序" : item.version) : item.path)
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                            }
-                        }
-                    }.padding(.vertical, 4)
-                }.width(min: 160, ideal: 240)
+                TableColumn("名称 / 状态") { item in TargetLabel(item: item) }
+                    .width(min: 158, ideal: 236)
                 TableColumn("占用") { item in
                     Text(item.scan.map { bytes($0.report.allocated) } ?? "—")
                         .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                 }.width(min: 80, ideal: 96, max: 125)
-                TableColumn("预计可省") { item in
-                    if let scan = item.scan, scan.plan != nil {
-                        Text(bytes(scan.report.saving)).monospacedDigit().fontWeight(.medium)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    } else {
-                        Text("未试压").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                }.width(min: 82, ideal: 96, max: 125)
+                TableColumn("已节省") { item in
+                    Text(item.scan.map { bytes($0.report.saving) } ?? "—")
+                        .foregroundStyle((item.scan?.report.saving ?? 0) > 0 ? Color.teal : .secondary)
+                        .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                }.width(min: 80, ideal: 96, max: 125)
+                TableColumn("比例") { item in
+                    Text(item.scan.map { percentage($0.report.fraction) } ?? "—")
+                        .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                }.width(min: 60, ideal: 69, max: 86)
             }
             .contextMenu(forSelectionType: String.self) { ids in
-                if let id = ids.first, let item = objects.first(where: { $0.id == id }) {
-                    if item.app {
-                        if item.replacementRestriction == nil {
-                            Button("压缩应用…") { model.requestApp(item) }.disabled(model.busy)
-                        }
-                        Button("导出压缩副本…") { model.apply(item, export: true) }.disabled(model.busy)
+                let list = objects.filter { ids.contains($0.id) }
+                if !list.isEmpty {
+                    if list.count > 1 || list.first?.replacementRestriction == nil {
+                        Button(list.count > 1 ? "批量压缩…" : "压缩…") { model.request(list) }.disabled(model.busy)
                     }
-                    Button("只读试压") { model.scan(item, estimate: true) }.disabled(model.busy)
-                    Button("在访达中显示") { reveal(id) }
-                    if item.section == .folders {
-                        Button("从列表移除") { model.remove(item) }.disabled(model.busy)
+                    Button("刷新所选") { model.scan(list) }.disabled(model.busy)
+                    if list.count == 1, let item = list.first, item.app {
+                        Button("导出压缩副本…") { model.export(item) }.disabled(model.busy)
+                    }
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(list.map { URL(fileURLWithPath: $0.path) }) }
+                    if model.section == .folders {
+                        Button("从列表移除") { model.remove(list) }.disabled(model.busy)
                     }
                 }
             } primaryAction: { ids in
-                if !model.busy, let item = objects.first(where: { ids.contains($0.id) }) {
-                    if item.replacementRestriction != nil { model.apply(item, export: true) }
-                    else if item.app { model.requestApp(item) }
-                    else { model.scan(item, estimate: true) }
+                let list = objects.filter { ids.contains($0.id) }
+                if !model.busy, let item = list.first {
+                    if list.count > 1 { model.request(list) }
+                    else if item.replacementRestriction != nil { model.export(item) }
+                    else if item.app { model.request(list) }
+                    else { model.scan(list) }
                 }
             }
             .overlay {
                 if objects.isEmpty && !model.cataloguing {
-                    if model.section == .folders && model.query.isEmpty {
+                    if model.section == .folders && model.query.isEmpty && model.filter == .all {
                         ContentUnavailableView {
                             Label("分析任意目录", systemImage: "folder.badge.plus")
                         } description: {
@@ -217,22 +218,25 @@ struct WorkspaceView: View {
             }
             Divider()
             HStack {
-                Text("\(objects.count) 项").foregroundStyle(.secondary)
+                Text("\(objects.count) 项 · 已选 \(chosen.count)").foregroundStyle(.secondary)
                 Spacer()
-                if model.section != .tools {
-                    Button("试压全部 \(objects.count) 项") { model.scan(objects, estimate: true) }
-                        .disabled(model.busy || objects.isEmpty).help("只读编码，可能耗时较长")
-                }
+                Button("全选") { model.selection = Set(objects.map(\.id)) }
+                    .disabled(objects.isEmpty || chosen.count == objects.count)
+                Button("批量压缩…") { model.request(chosen) }
+                    .disabled(model.busy || chosen.count < 2)
             }.padding(.horizontal, 14).frame(height: 42)
         }
     }
 
     @ViewBuilder var inspector: some View {
-        if let item = model.selected {
+        let chosen = model.selected
+        if chosen.count > 1 {
+            SelectionInspector(model: model, items: chosen)
+        } else if let item = chosen.first {
             Inspector(model: model, item: item).id(item.id)
         } else {
-            ContentUnavailableView("选择一个项目", systemImage: "sidebar.right",
-                                   description: Text("查看占用、变化与预计收益"))
+            ContentUnavailableView("选择项目", systemImage: "sidebar.right",
+                                   description: Text("按住 ⌘ 或 ⇧ 可多选"))
         }
     }
 
@@ -248,7 +252,12 @@ struct WorkspaceView: View {
                         Text(URL(fileURLWithPath: entry.path).lastPathComponent).font(.headline)
                         Text(entry.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                         Text("\(entry.date.formatted()) · \(entry.entries.count) 个文件").font(.caption).foregroundStyle(.secondary)
-                        Text((entry.copy ? "副本内减少 " : "分配量减少 ") + bytes(entry.saving)).fontWeight(.medium)
+                        HStack {
+                            Text((entry.copy ? "副本节省 " : "本次节省 ") + bytes(entry.saving))
+                            if let before = entry.beforeBytes, before > 0 {
+                                Text(percentage(Double(entry.saving) / Double(before))).foregroundStyle(.teal)
+                            }
+                        }.fontWeight(.medium)
                         if !entry.copy && entry.path.lowercased().hasSuffix(".app") {
                             Text("原件在废纸篓中仍占空间").font(.caption).foregroundStyle(.secondary)
                         }
@@ -274,30 +283,35 @@ struct WorkspaceView: View {
         }
     }
 
-    func confirm(_ item: Target) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label(item.app ? "压缩 " + item.name : "压缩目录", systemImage: item.app ? "arrow.down.to.line" : "exclamationmark.triangle")
-                .font(.title2.bold())
-            Text(item.path).textSelection(.enabled).fontWeight(.medium)
-            if let scan = item.scan, scan.plan != nil {
-                Text("\(scan.report.candidates) 个文件 · 预计可省 \(bytes(scan.report.saving))")
+}
+
+struct TargetLabel: View {
+    let item: Target
+    var state: String {
+        if item.failure != nil { return "无法访问" }
+        guard let report = item.scan?.report else { return "未统计" }
+        if report.compressed > 0 { return "已压缩" }
+        return report.errors > 0 ? "统计不完整" : "未压缩"
+    }
+
+    var body: some View {
+        HStack(spacing: 9) {
+            FileIcon(item: item, size: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 5) {
+                    Text(state).foregroundStyle(item.failure != nil ? Color.orange :
+                        (item.scan?.report.compressed ?? 0) > 0 ? .teal : .secondary)
+                    if item.needsAdministrator {
+                        Image(systemName: "lock").accessibilityLabel("需管理员授权").help("需管理员授权")
+                    } else if item.replacementRestriction != nil {
+                        Text("· 仅导出").foregroundStyle(.secondary)
+                    } else if !item.app {
+                        Text(item.path).foregroundStyle(.secondary).truncationMode(.middle)
+                    }
+                }.font(.caption).lineLimit(1)
             }
-            if item.needsAdministrator {
-                Label("本次需管理员授权，保留原属主和权限。", systemImage: "touchid")
-                    .foregroundStyle(.secondary)
-            }
-            Text(item.app ?
-                "请先退出应用和更新器。校验后原位替换，原件移入废纸篓。确认应用可用后再清理原件。" :
-                "请先停止写入并备份。文件会逐个替换，无法整体撤销。请勿用于数据库、同步目录或唯一副本。")
-            HStack {
-                Spacer()
-                Button("取消", role: .cancel) { model.pending = nil }.keyboardShortcut(.cancelAction)
-                Button(item.needsAdministrator ? "授权并压缩" : item.app ? "压缩并替换" : "确认压缩") {
-                    model.pending = nil
-                    DispatchQueue.main.async { model.apply(item) }
-                }.buttonStyle(.borderedProminent)
-            }
-        }.padding(25).frame(width: 460)
+        }.padding(.vertical, 4).help(item.path)
     }
 }
 
@@ -324,93 +338,54 @@ struct Inspector: View {
                 }
                 Text(item.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 if let failure = item.failure { Text(failure).foregroundStyle(.orange) }
-                if let scan = item.scan { space(scan) }
-                else if !item.app {
-                    Button("统计目录占用") { model.scan(item) }.disabled(model.busy)
+                if let scan = item.scan {
+                    Footprint(totals: Totals([item]))
+                    let excluded = scan.report.skipped + scan.report.errors
+                    if excluded > 0 {
+                        Text("未计入 \(excluded.formatted()) 项").foregroundStyle(.orange).font(.caption)
+                    }
                 }
-                if !item.app && (item.scan?.report.canWrite ?? true) { policy }
+                if !item.app && (item.scan?.report.canWrite ?? true) {
+                    DirectoryPolicy(model: model, items: [item])
+                }
                 actions
                 Divider()
                 evidence
                 if let scan = item.scan, !item.app && !scan.groups.isEmpty { breakdown(scan) }
                 if item.section == .folders {
                     Divider()
-                    Button("从列表移除") { model.remove(item) }.disabled(model.busy).help("不会删除文件")
+                    Button("从列表移除") { model.remove([item]) }.disabled(model.busy).help("不会删除文件")
                 }
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(.background.secondary)
     }
 
-    func space(_ scan: Scan) -> some View {
-        let r = scan.report
-        let tested = scan.plan != nil
-        return VStack(alignment: .leading, spacing: 9) {
-            Text(tested ? (item.app ? "应用预计减少" : r.canWrite ? "预计可省" : "理论可省 · 仅分析") : "文件分配量").foregroundStyle(.secondary)
-            Text(bytes(tested ? r.saving : r.allocated)).font(.system(size: 30, weight: .semibold, design: .rounded))
-                .monospacedDigit().foregroundStyle(tested ? Color.teal : Color.primary)
-            if tested {
-                ProgressView(value: Double(r.saving), total: Double(max(1, r.allocated))).tint(.teal)
-                LabeledContent("当前占用", value: bytes(r.allocated))
-                LabeledContent("试压命中", value: "\(r.candidates.formatted()) / \(r.tested.formatted()) 个文件")
-                LabeledContent("其中静置 ≥ 90 天", value: bytes(r.coldSaving))
-                if r.shared + r.locked > 0 {
-                    Text("共享或硬链接 \(r.shared.formatted()) · 受限 \(r.locked.formatted())")
-                        .foregroundStyle(.secondary).font(.caption)
-                }
-            } else {
-                Text("\(r.files.formatted()) 个文件").foregroundStyle(.secondary)
-            }
-            if r.compressed > 0 { LabeledContent("已压缩文件占用", value: bytes(r.compressedBytes)) }
-            if r.skipped + r.errors > 0 {
-                Text("未计入 \((r.skipped + r.errors).formatted()) 项").foregroundStyle(.orange).font(.caption)
-            }
-            if !r.canWrite && !r.bundle {
-                Text("仅分析。压缩需自有、非共享的可写 4 KiB APFS 目录。")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    var policy: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Picker("静置时间", selection: Binding(get: { item.policy.days }, set: {
-                model.setPolicy(Policy(days: $0, writable: item.policy.writable), path: item.path)
-            })) {
-                Text("不限").tag(0)
-                ForEach([7, 30, 90, 180], id: \.self) { Text("至少 \($0) 天").tag($0) }
-            }
-            Toggle("包含有写权限的文件", isOn: Binding(get: { item.policy.writable }, set: {
-                model.setPolicy(Policy(days: item.policy.days, writable: $0), path: item.path)
-            })).toggleStyle(.checkbox)
-            if item.policy.writable { Text("仅用于闲置、可再生的文件。").font(.caption).foregroundStyle(.secondary) }
-        }.disabled(model.busy)
-    }
-
     var actions: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 if item.replacementRestriction != nil {
-                    Button("导出压缩副本…") { model.apply(item, export: true) }.buttonStyle(.borderedProminent)
-                } else if item.app {
-                    Button("压缩应用…") { model.requestApp(item) }.buttonStyle(.borderedProminent)
+                    Button("导出压缩副本…") { model.export(item) }.buttonStyle(.borderedProminent)
+                } else if item.app || item.scan?.report.canWrite == true {
+                    Button(item.app ? "压缩应用…" : "压缩…") { model.request([item]) }.buttonStyle(.borderedProminent)
                 }
-                Button(item.scan?.plan == nil ? "只读试压" : "重新试压") { model.scan(item, estimate: true) }
-                    .help("实际编码，不写回文件（⌘R）")
+                Button(item.scan == nil ? "统计占用" : "刷新") { model.scan([item]) }
+                    .help("刷新当前状态（⌘R）")
                 if item.app && item.replacementRestriction == nil {
                     Menu {
-                        Button("导出压缩副本…") { model.apply(item, export: true) }
+                        Button("导出压缩副本…") { model.export(item) }
                     } label: { Image(systemName: "ellipsis") }
                     .menuStyle(.borderlessButton).fixedSize().help("更多操作")
-                } else if !item.app, let scan = item.scan, scan.plan != nil, scan.report.saving > 0, scan.report.canWrite {
-                    Button("压缩…") { model.pending = item }.buttonStyle(.borderedProminent)
                 }
             }.disabled(model.busy)
-            Text(item.replacementRestriction ?? (item.app ? "原位替换，原件移入废纸篓。" :
-                    "仅压缩可节省至少 10% 的文件。"))
-                .foregroundStyle(.secondary).font(.caption)
-            if item.scan?.plan != nil && item.snapshots == nil {
-                Text("快照状态未知").font(.caption).foregroundStyle(.secondary)
+            if let why = item.replacementRestriction {
+                Text(why).foregroundStyle(.secondary).font(.caption)
+            } else if item.app {
+                Text(item.needsAdministrator ? "需管理员授权，原件移入废纸篓。" : "原位替换，原件移入废纸篓。")
+                    .foregroundStyle(.secondary).font(.caption)
+            } else if let r = item.scan?.report {
+                Text(r.canWrite ? "仅压缩可节省至少 10% 的文件。" : "仅分析。压缩需自有、非共享的可写 4 KiB APFS 目录。")
+                    .foregroundStyle(.secondary).font(.caption)
             }
             if let count = item.snapshots, count > 0 {
                 Text("\(count) 个快照可能保留旧数据块").foregroundStyle(.orange).font(.callout)
@@ -465,15 +440,16 @@ struct Inspector: View {
     func breakdown(_ scan: Scan) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
-            Text(scan.plan == nil ? "占用最多" : "预计节省最多").font(.headline)
+            Text("占用最多").font(.headline)
             ForEach(scan.groups.prefix(10)) { group in
                 Button {
-                    if !group.id.isEmpty { model.open(URL(fileURLWithPath: item.path).appendingPathComponent(group.id)) }
+                    if !group.id.isEmpty { model.open([URL(fileURLWithPath: item.path).appendingPathComponent(group.id)]) }
                 } label: {
                     HStack {
                         Text(group.id.isEmpty ? "本层文件" : group.id).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Text(bytes(scan.plan == nil ? group.bytes : group.saving)).monospacedDigit().foregroundStyle(.secondary)
+                        if group.saving > 0 { Text("省 " + bytes(group.saving)).font(.caption).foregroundStyle(.teal) }
+                        Text(bytes(group.bytes)).monospacedDigit().foregroundStyle(.secondary)
                         if !group.id.isEmpty { Image(systemName: "chevron.right").font(.caption) }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(group.id.isEmpty || model.busy)

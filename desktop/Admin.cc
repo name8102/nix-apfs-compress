@@ -174,6 +174,7 @@ struct Stage {
 
 struct Marker { Stat st; int64_t saving; };
 struct AppManagementDenied {};
+struct NoSavings {};
 
 std::vector<Marker> compress(const std::string &copy, int root)
 {
@@ -198,9 +199,9 @@ std::vector<Marker> compress(const std::string &copy, int root)
         Stat out{};
         auto saved = appcopy::encodeCopy(parent.fd, name, file.fd, st, work, out, true);
         if (saved > 0) result.push_back({out, saved});
-        if (!(++count % 500)) emit("P 正在制作压缩副本 · 已试压 " + std::to_string(count) + " 个文件");
+        if (!(++count % 500)) emit("P 正在制作压缩副本 · 已处理 " + std::to_string(count) + " 个文件");
     }
-    if (result.empty()) throw std::runtime_error("未找到可以安全压缩并节省至少 10% 的文件");
+    if (result.empty()) throw NoSavings{};
     return result;
 }
 
@@ -346,6 +347,9 @@ int main(int argc, char **argv)
         if (dev > INT32_MAX) throw std::runtime_error("无效的卷身份");
         replace("/Applications", argv[1], trash, uid, dev, number(argv[3]), number(argv[4]));
         return 0;
+    } catch (const NoSavings &) {
+        std::puts("N");
+        return 1;
     } catch (const AppManagementDenied &) {
         std::puts("A");
         return 1;

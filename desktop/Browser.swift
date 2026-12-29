@@ -10,20 +10,25 @@ func bytes(_ n: Int64) -> String {
 }
 
 enum Ordering: String, CaseIterable {
-    case size = "占用最大", saving = "节省最多", name = "名称"
+    case size = "占用最大", saving = "节省最多", ratio = "节省比例", name = "名称"
 }
 
 @MainActor
 final class Browser: ObservableObject {
     @Published var section: SectionID = .apps {
         didSet {
-            if section != oldValue { query = ""; selection = visible.first?.path }
+            if section != oldValue { query = ""; filter = .all; selectFirst() }
         }
     }
     @Published var query = ""
     @Published var order = Ordering.size
     @Published var targets: [Target] = []
-    @Published var selection: String?
+    @Published var selection = Set<String>()
+    @Published var filter = CompressionFilter.all
+    @Published var batchResult: Batch.Result?
+    @Published var showResult = false
+    @Published var canStopQueue = false
+    @Published var stopping = false
     @Published var records: [Receipt] = []
     @Published var retained: [UUID: String] = [:]
     @Published var message: String?
@@ -32,7 +37,7 @@ final class Browser: ObservableObject {
     @Published var status = ""
     @Published var writing = false
     @Published var cataloguing = true
-    @Published var pending: Target?
+    @Published var pending: Batch?
     private var job: Task<Void, Never>?
     private var token = UUID()
     private var phase = ""
@@ -40,22 +45,24 @@ final class Browser: ObservableObject {
     private let defaultsKey = "chosenDirectories"
 
     var busy: Bool { !status.isEmpty }
-    var selected: Target? {
-        guard let selection else { return nil }
-        return targets.first { $0.path == selection && $0.section == section }
-    }
+    var selected: [Target] { visible.filter { selection.contains($0.id) } }
     var visible: [Target] {
-        targets.filter { $0.section == section && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
+        targets.filter { $0.section == section && filter.matches($0)
+            && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
             || $0.path.localizedCaseInsensitiveContains(query)) }.sorted { a, b in
             let x = a.scan?.report, y = b.scan?.report
             if order == .size, x?.allocated != y?.allocated { return (x?.allocated ?? -1) > (y?.allocated ?? -1) }
-            if order == .saving {
-                let l = a.scan?.plan == nil ? -1 : (x?.saving ?? 0)
-                let r = b.scan?.plan == nil ? -1 : (y?.saving ?? 0)
-                if l != r { return l > r }
-            }
+            if order == .saving, x?.saving != y?.saving { return (x?.saving ?? -1) > (y?.saving ?? -1) }
+            if order == .ratio, x?.fraction != y?.fraction { return (x?.fraction ?? -1) > (y?.fraction ?? -1) }
             return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
+    }
+
+    private func selectFirst() { selection = Set(visible.prefix(1).map(\.id)) }
+
+    func reconcileSelection() {
+        selection.formIntersection(visible.map(\.id))
+        if selection.isEmpty { selectFirst() }
     }
 
     func start() async {
@@ -76,11 +83,16 @@ final class Browser: ObservableObject {
         }
         // Don't automatically traverse a restored personal folder or a large Store.
         for item in discovered where item.section == .apps {
-            let scan = await Task.detached(priority: .utility) { try? Service.scan(item.path) }.value
-            if let i = index(item.path), targets[i].scan == nil { targets[i].scan = scan }
+            let result = await Task.detached(priority: .utility) { Result { try Service.scan(item.path) } }.value
+            if let i = index(item.path), targets[i].scan == nil {
+                switch result {
+                case .success(let scan): targets[i].scan = scan
+                case .failure(let error): targets[i].failure = error.localizedDescription
+                }
+            }
         }
         cataloguing = false
-        if selection == nil { selection = visible.first?.path }
+        reconcileSelection()
     }
 
     private func index(_ path: String) -> Int? { targets.firstIndex { $0.path == path } }
@@ -88,43 +100,47 @@ final class Browser: ObservableObject {
         UserDefaults.standard.set(targets.filter { $0.section == .folders }.map(\.path), forKey: defaultsKey)
     }
 
-    func open(_ url: URL) {
-        do {
-            let path = try Service.canonical(url).path
-            guard Discovery.directory(path) else { throw Problem("请选择本地目录。") }
-            if index(path) == nil {
-                targets.append(Target.make(path, .folders))
-                saveChoices()
-            }
-            let item = targets[index(path)!]
-            section = item.section
-            query = ""
-            selection = item.path
-            if !busy && item.scan == nil { scan(item) }
-        } catch { message = error.localizedDescription }
+    func open(_ urls: [URL]) {
+        guard !busy else { return }
+        var added = [Target]()
+        for url in urls where url.isFileURL {
+            do {
+                let path = try Service.canonical(url).path
+                guard Discovery.directory(path) else { throw Problem("请选择本地目录。") }
+                if index(path) == nil { targets.append(Target.make(path, .folders)) }
+                if !added.contains(where: { $0.path == path }) { added.append(targets[index(path)!]) }
+            } catch { message = error.localizedDescription }
+        }
+        guard let first = added.first else { return }
+        saveChoices()
+        section = first.section
+        query = ""
+        filter = .all
+        selection = Set(added.filter { $0.section == section }.map(\.id))
+        scan(added.filter { $0.scan == nil })
     }
 
     func choose() {
+        guard !busy else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
         panel.treatsFilePackagesAsDirectories = true
-        panel.prompt = "分析目录"
-        if panel.runModal() == .OK, let url = panel.url { open(url) }
+        panel.prompt = "添加目录"
+        if panel.runModal() == .OK { open(panel.urls) }
     }
 
-    func remove(_ item: Target) {
-        guard item.section == .folders else { return }
-        targets.removeAll { $0.path == item.path }
-        selection = visible.first?.path
+    func remove(_ items: [Target]) {
+        let paths = Set(items.filter { $0.section == .folders }.map(\.id))
+        targets.removeAll { paths.contains($0.id) }
+        reconcileSelection()
         saveChoices()
     }
 
     func setPolicy(_ policy: Policy, path: String) {
         guard let i = index(path), !busy else { return }
         targets[i].policy = policy
-        targets[i].scan?.plan = nil
-        targets[i].scan?.groups.sort { $0.bytes > $1.bytes }
     }
 
     private func run(_ title: String, write: Bool = false,
@@ -149,44 +165,49 @@ final class Browser: ObservableObject {
             status = ""
             token = UUID()
             writing = false
+            canStopQueue = false
+            stopping = false
             job = nil
         }
     }
 
     func stop() {
+        if writing { stopping = true; return }
         job?.cancel()
         status = "正在停止…"
     }
 
-    func scan(_ item: Target, estimate: Bool = false) {
-        scan([item], estimate: estimate)
+    func request(_ items: [Target]) {
+        guard !busy, !items.isEmpty else { return }
+        let missing = items.filter { $0.scan == nil && $0.failure == nil }
+        if missing.isEmpty { confirm(items) }
+        else { scan(missing, thenConfirm: items.map(\.id)) }
     }
 
-    func requestApp(_ item: Target) {
-        guard !busy else { return }
-        if item.needsAdministrator && item.scan?.plan == nil {
-            scan([item], estimate: true, confirmReplacement: true)
-        } else if item.needsAdministrator && (item.scan?.report.saving ?? 0) == 0 {
-            message = "没有符合条件的文件。"
-        } else {
-            pending = item
+    private func confirm(_ items: [Target]) {
+        let batch = Batch(selected: items)
+        guard !batch.ready.isEmpty else {
+            message = items.count == 1 ? items[0].restriction : "所选项目均不支持原位压缩。"
+            return
         }
+        guard Totals(batch.ready).overlapping == 0 else {
+            message = "所选目录重叠，请只选择其中一层。"
+            return
+        }
+        pending = batch
     }
 
-    func scan(_ list: [Target], estimate: Bool, confirmReplacement: Bool = false) {
+    func scan(_ list: [Target], thenConfirm ids: [String] = []) {
         guard !list.isEmpty else { return }
-        run(estimate ? "只读试压" : "统计占用") { [self] progress in
+        run("统计占用") { [self] progress in
             var failures = 0
             for (offset, item) in list.enumerated() {
                 if Task.isCancelled { break }
                 let prefix = list.count > 1 ? "\(offset + 1)/\(list.count) · " : ""
-                let title = prefix + (estimate ? "试压 " : "分析 ") + item.name
-                status = title
+                phase = prefix + "统计 " + item.name
+                status = phase
                 let worker = Task.detached(priority: .userInitiated) {
-                    try Service.scan(item.path, policy: estimate ? item.policy : nil, progress: { n, b in
-                        if list.count == 1 { return progress(n, b) }
-                        return !Task.isCancelled
-                    })
+                    try Service.scan(item.path, progress: progress)
                 }
                 do {
                     let scan = try await withTaskCancellationHandler(operation: { try await worker.value },
@@ -195,14 +216,11 @@ final class Browser: ObservableObject {
                         targets[i].scan = scan
                         targets[i].failure = nil
                         targets[i].usage = nil
-                    }
-                    if estimate && list.count == 1 && !Task.isCancelled {
-                        let (snapshots, installs) = await Task.detached {
-                            (Discovery.snapshots(scan.report.volume), item.app ? Discovery.installations(item.path) : nil)
-                        }.value
-                        if let i = index(item.path) {
-                            targets[i].snapshots = snapshots
-                            targets[i].installations = installs
+                        if item.app {
+                            let refreshed = Target.make(item.path, item.section)
+                            targets[i].needsAdministrator = refreshed.needsAdministrator
+                            targets[i].replacementRestriction = refreshed.replacementRestriction
+                            targets[i].version = refreshed.version
                         }
                     }
                 } catch {
@@ -214,15 +232,14 @@ final class Browser: ObservableObject {
                     }
                 }
             }
-            if confirmReplacement, !Task.isCancelled, let i = index(list[0].path) {
-                let item = targets[i]
-                if let failure = item.failure { message = failure }
-                else if let r = item.scan?.report, r.errors == 0 && r.saving > 0 { pending = item }
-                else { message = "没有符合条件的文件。" }
+            if !ids.isEmpty && !Task.isCancelled {
+                confirm(ids.compactMap { path in targets.first { $0.id == path } })
             }
             if list.count > 1 {
-                notice = Task.isCancelled ? "已停止。" : "已检查 \(list.count) 项，\(failures) 项无法访问。"
+                notice = Task.isCancelled ? "已停止。" : "已统计 \(list.count - failures) 项" +
+                    (failures == 0 ? "" : " · \(failures) 项无法访问")
             }
+            reconcileSelection()
         }
     }
 
@@ -237,60 +254,95 @@ final class Browser: ObservableObject {
         run("查询近期变化 · " + item.name) { [self] _ in
             let worker = Task.detached(priority: .utility) { ac_activity(item.path) { Task.isCancelled } }
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
-            if !Task.isCancelled, let i = index(item.path) { targets[i].activity = result }
+            if Task.isCancelled { return }
+            let (snapshots, installs) = await Task.detached {
+                (item.scan.flatMap { Discovery.snapshots($0.report.volume) },
+                 item.app ? Discovery.installations(item.path) : nil)
+            }.value
+            if !Task.isCancelled, let i = index(item.path) {
+                targets[i].activity = result
+                targets[i].snapshots = snapshots
+                targets[i].installations = installs
+            }
         }
     }
 
-    func apply(_ item: Target, export: Bool = false) {
-        guard !busy else { return }
-        var parent: URL?
-        if export {
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-            panel.canCreateDirectories = true
-            panel.prompt = "导出压缩副本"
-            panel.message = "请选择同一卷上的目录。"
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            parent = url
+    func export(_ item: Target) {
+        guard !busy, item.app else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "导出压缩副本"
+        panel.message = "请选择同一卷上的目录。"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        run("导出 " + item.name, write: true) { [self] progress in
+            try await single(item, folder: folder, progress: progress)
         }
-        let folder = parent
-        run("正在压缩 " + item.name, write: true) { [self] progress in
-            if let i = index(item.path) { targets[i].scan?.plan = nil }
-            let update: (String) -> Void = { text in
-                DispatchQueue.main.async {
-                    self.phase = text + " · " + item.name
-                    self.status = self.phase
+    }
+
+    func apply(_ batch: Batch) {
+        guard !busy, !batch.ready.isEmpty else { return }
+        let count = batch.selected.count
+        run("正在压缩", write: true) { [self] progress in
+            if count == 1 { try await single(batch.selected[0], progress: progress); return }
+            let result = await batch.execute(stop: { self.stopping }) { item, offset in
+                self.canStopQueue = offset < count - 1
+                return try await self.process(item, prefix: "\(offset + 1)/\(count) · ", progress: progress)
+            }
+            batchResult = result
+            showResult = true
+            notice = "完成 \(result.completed) · 跳过 \(result.skipped) · 异常 \(result.issues) · 节省 " + bytes(result.saving)
+            reconcileSelection()
+        }
+    }
+
+    private func single(_ item: Target, folder: URL? = nil, progress: @escaping ACProgress) async throws {
+        let (record, warning) = try await process(item, folder: folder, prefix: "", progress: progress)
+        notice = item.name + (record.copy ? " · 副本节省 " : " · 节省 ") + bytes(record.saving)
+        if item.app && !record.copy { notice += " · 原件已移入废纸篓" }
+        if let warning { message = warning }
+        if record.copy { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.path)]) }
+        reconcileSelection()
+    }
+
+    private func process(_ item: Target, folder: URL? = nil, prefix: String,
+                         progress: @escaping ACProgress) async throws -> (Receipt, String?) {
+        let current = token
+        phase = prefix + item.name
+        status = phase
+        let update: (String) -> Void = { text in
+            DispatchQueue.main.async {
+                guard self.token == current else { return }
+                self.phase = prefix + text + " · " + item.name
+                self.status = self.phase
+            }
+        }
+        let (record, warning, refreshed) = try await Task.detached(priority: .userInitiated) {
+            let result = try Service.compress(item, exportTo: folder, progress: progress, phase: update)
+            var issues = [result.warning].compactMap { $0 }
+            do { try result.receipt.save() }
+            catch { issues.append("记录保存失败：" + error.localizedDescription) }
+            var refreshed: Scan?
+            if !result.receipt.copy {
+                do { refreshed = try Service.scan(item.path) }
+                catch { issues.append("刷新失败：" + error.localizedDescription) }
+            }
+            return (result.receipt, issues.isEmpty ? nil : issues.joined(separator: "\n"), refreshed)
+        }.value
+        records.insert(record, at: 0)
+        if !record.copy {
+            for i in targets.indices {
+                let path = targets[i].path
+                if path == item.path || path.hasPrefix(item.path + "/") || item.path.hasPrefix(path + "/") {
+                    targets[i].activity = nil
+                    targets[i].usage = nil
+                    targets[i].scan = path == item.path ? refreshed : nil
+                    targets[i].failure = nil
                 }
             }
-            let (outcome, saveError) = try await Task.detached(priority: .userInitiated) {
-                let result: Service.Outcome
-                if item.app {
-                    result = try Service.compressApp(item.path, cached: item.scan, exportTo: folder,
-                                                     progress: progress, phase: update)
-                } else {
-                    guard let scan = item.scan else { throw Problem("请先试压目录。") }
-                    result = try Service.apply(item.path, scan: scan, progress: progress)
-                }
-                do { try result.receipt.save(); return (result, "") }
-                catch { return (result, error.localizedDescription) }
-            }.value
-            let record = outcome.receipt
-            records.insert(record, at: 0)
-            let delta = bytes(record.saving)
-            notice = item.name + (record.copy ? " · 副本内减少 " : " · 文件分配量减少 ") + delta
-            if item.app && !record.copy { notice += " · 原件已移入废纸篓" }
-            if !saveError.isEmpty { message = "已压缩，记录保存失败：\(saveError)" }
-            if let warning = outcome.warning { message = item.app ? warning : "部分文件未压缩。\n" + warning }
-            if record.copy {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.path)])
-            } else if let i = index(item.path) {
-                targets[i].activity = nil
-                targets[i].usage = nil
-                targets[i].scan = await Task.detached { try? Service.scan(item.path) }.value
-            }
-            if !item.app { section = .history }
         }
+        return (record, warning)
     }
 
     func check(_ receipt: Receipt) {

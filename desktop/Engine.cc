@@ -52,7 +52,7 @@ bool ac_busy(const ACPlan *plan, const uint64_t *inodes, int count)
 namespace {
 using namespace appcopy;
 using Clock = std::chrono::steady_clock;
-enum class Mode { inventory, estimate, apply, copy, install };
+enum class Mode { inventory, prepare, apply, copy, install };
 
 bool ends(const std::string &s, const char *suffix)
 {
@@ -110,9 +110,10 @@ struct Walk {
     ACMarker marker;
     Job &job;
     const ACPlan *plan;
-    ACPlan *estimate;
+    ACPlan *prepare;
     time_t now, cutoff;
     bool writable;
+    int64_t blockSize;
     Clock::time_point next{};
     std::unordered_set<ino_t> hardlinks;
     std::map<std::string, std::pair<int64_t, int64_t>> groups;
@@ -128,55 +129,49 @@ struct Walk {
         if (st.st_flags & UF_COMPRESSED) {
             ++r.compressed;
             r.compressedBytes += bytes;
-            if (mode == Mode::inventory) mark(marker, st, 0);
+            // Only compressed data forks contribute. Rounding each file
+            // independently avoids counting sparse files and tail slack.
+            auto plain = (st.st_size / blockSize + (st.st_size % blockSize != 0)) * blockSize;
+            r.saving += std::max<int64_t>(0, plain - bytes);
+            if (mode == Mode::inventory && marker) mark(marker, st, 0);
             return;
         }
         if (mode == Mode::inventory || st.st_flags || (st.st_mode & 07000)
             || !Writer::accepts(st.st_size) || bytes < st.st_size) return;
         if (st.st_nlink != 1) { ++r.shared; return; }
-        if (plan) {
-            auto it = plan->entries.find(relative);
-            if (it == plan->entries.end()) return;
-            const auto &before = it->second;
-            if (mode == Mode::apply ? !unchanged(st, before)
-                : st.st_size != before.st_size || !sameTime(st.st_mtimespec, before.st_mtimespec)) {
-                ++r.skipped;
-                return;
-            }
+        if (prepare) {
+            // Snapshot eligibility, not an encoding estimate. Read and encode
+            // only during the verified write; the plan can only shrink.
+            if (!r.bundle && (!allowed || st.st_uid != ::geteuid()
+                || (!writable && (st.st_mode & 0222)) || last > cutoff)) return;
+            prepare->entries.emplace(relative, st);
+            ++r.candidates;
+            return;
+        }
+        auto it = plan->entries.find(relative);
+        if (it == plan->entries.end()) return;
+        const auto &before = it->second;
+        if (mode == Mode::apply ? !unchanged(st, before)
+            : st.st_size != before.st_size || !sameTime(st.st_mtimespec, before.st_mtimespec)) {
+            ++r.skipped;
+            return;
         }
         int64_t saving = 0;
         Stat out{};
-        if (r.bundle || !r.canWrite) {
+        if (r.bundle) {
             Fd src(::openat(dir, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
             Stat now{};
             if (src.fd < 0 || ::fstat(src.fd, &now) || !unchanged(st, now)) { ++r.errors; return; }
-            if (!copyLabels(src.fd)) { ++r.locked; return; }
-            ++r.tested;
-            if (mode == Mode::copy || mode == Mode::install) {
-                saving = encodeCopy(dir, name, src.fd, st, job.workspace, out, mode == Mode::install);
-                if (!saving) ++r.skipped;
-            } else {
-                Writer writer(-1, *current(), st.st_size);
-                writer.readFrom(src.fd, [] {}, [](std::string_view) {});
-                if (!writer.finish(false)) return;
-                saving = bytes - static_cast<int64_t>(writer.estimatedBytes());
-                if (saving * 10 < bytes) return;
-            }
+            if (!copyLabels(src.fd)) return;
+            saving = encodeCopy(dir, name, src.fd, st, job.workspace, out, mode == Mode::install);
         } else {
-            if (!allowed || st.st_uid != ::geteuid() || (!writable && (st.st_mode & 0222))
-                || (mode == Mode::estimate && last > cutoff)) { ++r.locked; return; }
+            if (!allowed || st.st_uid != ::geteuid()) return;
             auto old = job.saved;
             job.process(dir, name, st, true, Tree::generic);
             saving = job.saved - old;
-            if (saving && mode == Mode::apply)
-                check(::fstatat(dir, name, &out, AT_SYMLINK_NOFOLLOW), "check replaced file");
+            if (saving) check(::fstatat(dir, name, &out, AT_SYMLINK_NOFOLLOW), "check replaced file");
         }
-        if (saving <= 0) return;
-        ++r.candidates;
-        r.saving += saving;
-        if (last <= now - 90 * 86400) r.coldSaving += saving;
-        if (!estimate) mark(marker, out, saving);
-        else if (r.canWrite || r.bundle) estimate->entries.emplace(relative, st);
+        if (saving > 0) mark(marker, out, saving);
     }
 
     void visit(int dir, const std::string &prefix, bool allowed)
@@ -220,7 +215,7 @@ struct Walk {
     }
 };
 
-void walk(const char *path, Mode mode, ACPlan *estimate, const ACPlan *plan, int days,
+void walk(const char *path, Mode mode, ACPlan *prepare, const ACPlan *plan, int days,
           bool writable, ACReport &r, ACProgress progress, ACGroup group, ACMarker marker)
 {
     Fd root(::open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC));
@@ -229,25 +224,25 @@ void walk(const char *path, Mode mode, ACPlan *estimate, const ACPlan *plan, int
     identify(root.fd, st, r);
     if (mode == Mode::apply && (!r.canWrite || r.bundle || plan->bundle
         || st.st_dev != plan->root.st_dev || st.st_ino != plan->root.st_ino))
-        throw std::runtime_error("目录身份或权限已变化，请重新试压");
+        throw std::runtime_error("目录身份或权限已变化，请刷新后重试");
     if ((mode == Mode::copy || mode == Mode::install) && (!r.bundle || st.st_dev != plan->root.st_dev || st.st_ino == plan->root.st_ino))
         throw std::runtime_error("副本身份异常");
-    if (estimate) {
-        estimate->entries.clear();
-        estimate->root = st;
-        estimate->bundle = r.bundle;
+    if (prepare) {
+        prepare->entries.clear();
+        prepare->root = st;
+        prepare->bundle = r.bundle;
     }
     Session session;
     Index index("");
     Workspace workspace(root.fd);
     Job job{mode == Mode::apply, false, true, false, root.fd, INT64_MAX, 0, 10,
             st.st_dev, index, workspace, true};
-    Walk worker{mode, r, progress, marker, job, plan, estimate,
-                time(nullptr), days ? time(nullptr) - days * 86400 : INT64_MAX, writable, {}, {}, {}};
+    struct statfs fs{};
+    check(::fstatfs(root.fd, &fs), "statfs");
+    Walk worker{mode, r, progress, marker, job, plan, prepare,
+                time(nullptr), days ? time(nullptr) - days * 86400 : INT64_MAX, writable, std::max<int64_t>(1, fs.f_bsize), {}, {}, {}};
     worker.visit(root.fd, "", r.canWrite);
-    r.tested += job.tested;
     r.shared += job.shared;
-    r.locked += job.protectedFiles;
     r.skipped += job.busy;
     if (group) for (auto &[name, values] : worker.groups)
         group(name.c_str(), values.first, values.second);
@@ -274,7 +269,7 @@ bool ac_scan(const char *path, ACPlan *plan, int days, bool writable, ACReport *
              ACProgress progress, ACGroup group, ACMarker marker)
 {
     return run(r, [&] {
-        walk(path, plan ? Mode::estimate : Mode::inventory, plan, nullptr, days, writable,
+        walk(path, plan ? Mode::prepare : Mode::inventory, plan, nullptr, days, writable,
              *r, progress, group, marker);
     });
 }
@@ -283,7 +278,7 @@ bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy, bool in
               ACReport *r, ACProgress progress, ACMarker marker)
 {
     return run(r, [&] {
-        if (!plan || plan->entries.empty()) throw std::runtime_error("请先完成试压");
+        if (!plan || plan->entries.empty()) throw std::runtime_error("没有符合条件的文件");
         if (installing && !newCopy) throw std::runtime_error("应用替换缺少暂存路径");
         if (newCopy) {
             struct statfs fs{};
@@ -291,7 +286,7 @@ bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy, bool in
                 throw std::runtime_error("导出需要 4 KiB APFS 卷");
             Stat src{};
             if (!plan->bundle || ::lstat(path, &src) || !unchanged(src, plan->root))
-                throw std::runtime_error("应用已变化，请重新试压");
+                throw std::runtime_error("应用已变化，请刷新后重试");
             if (installing) {
                 std::string parent(path);
                 parent.resize(parent.rfind('/'));

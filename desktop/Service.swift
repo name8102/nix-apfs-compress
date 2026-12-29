@@ -48,6 +48,7 @@ struct Receipt: Codable, Identifiable {
     var root: UInt64 = 0
     var contentsID: UInt64?
     var originalInTrash: String?
+    var beforeBytes: Int64?
     var skipped: Int64 = 0
     var entries = [Mark: Int64]()
     var saving: Int64 { entries.values.reduce(0, +) }
@@ -86,7 +87,7 @@ enum Service {
         let recorded = receipt.map { Dictionary(grouping: $0.entries, by: { $0.key.inode }) }
         let ok = ac_scan(path, plan?.ptr, Int32(policy?.days ?? 0), policy?.writable ?? false, &report, progress,
             { name, bytes, saving in
-                if let name, let key = String(validatingCString: name), bytes > 0 {
+                if let name, let key = String(validatingCString: name), bytes > 0 || saving > 0 {
                     groups.append(Group(id: key, bytes: bytes, saving: saving))
                 }
             }, { inode, size, sec, ns, blocks, _ in
@@ -108,7 +109,7 @@ enum Service {
                 throw Problem("应用内容目录已被替换，无法核实旧记录。")
             }
         }
-        groups.sort { $0.saving == $1.saving ? $0.bytes > $1.bytes : $0.saving > $1.saving }
+        groups.sort { $0.bytes > $1.bytes }
         return Scan(report: report, groups: groups, plan: plan, remaining: remaining)
     }
 
@@ -198,7 +199,7 @@ enum Service {
             throw Problem("无法核实当前占用。")
         }
         if result.open.isEmpty, let plan = scan?.plan, ac_busy(plan.ptr, inodes, Int32(inodes.count)) {
-            throw Problem("试压清单中的文件仍被占用。")
+            throw Problem("压缩清单中的文件仍被占用。")
         }
         return result
     }
@@ -273,17 +274,36 @@ enum Service {
         let prepared: Scan
         if let cached, cached.plan != nil { prepared = cached }
         else {
-            phase("只读试压")
+            phase("检查文件")
             prepared = try scan(source, policy: Policy(), progress: progress)
         }
         guard prepared.report.rootID == original.st_ino, prepared.report.device == original.st_dev,
               prepared.report.bundle, prepared.report.errors == 0 else { throw Problem("应用已变化或有文件无法读取。") }
-        guard prepared.report.saving > 0 else { throw Problem("没有文件可再节省 10%。") }
+        guard prepared.report.candidates > 0 else { throw NoSavings() }
         if exportTo == nil && original.st_uid == 0 {
             return try Admin.compress(url, scan: prepared, phase: phase)
         }
         return try apply(source, scan: prepared, destination: exportTo.map(Destination.export) ?? .replaceApp,
                          progress: progress, phase: phase, recycle: recycle)
+    }
+
+    static func compress(_ item: Target, exportTo: URL? = nil, progress: @escaping ACProgress = { _, _ in true },
+                         phase: @escaping (String) -> Void = { _ in }) throws -> Outcome {
+        if item.app {
+            var st = stat()
+            if exportTo == nil && (lstat(item.path, &st) != 0 || (st.st_uid == 0) != item.needsAdministrator) {
+                throw Problem("应用属主已变更，请刷新列表。")
+            }
+            return try compressApp(item.path, cached: item.scan, exportTo: exportTo, progress: progress, phase: phase)
+        }
+        phase("检查文件")
+        let plan = try scan(item.path, policy: item.policy, progress: progress)
+        guard let old = item.scan?.report, old.device == plan.report.device, old.rootID == plan.report.rootID,
+              old.canWrite && plan.report.canWrite && !plan.report.bundle && exportTo == nil else {
+            throw Problem("目录身份或权限已变化，请刷新后重试。")
+        }
+        phase("压缩文件")
+        return try apply(item.path, scan: plan, progress: progress)
     }
 
     static func apply(_ source: String, scan: Scan, destination action: Destination = .files,
@@ -297,8 +317,9 @@ enum Service {
         case .export(let dir): parent = dir; installing = false
         case .replaceApp: parent = URL(fileURLWithPath: source).deletingLastPathComponent(); installing = true
         }
-        guard let plan = scan.plan, scan.report.saving > 0, scan.report.bundle == (parent != nil)
-            else { throw Problem("请先试压当前选择。") }
+        guard let plan = scan.plan, scan.report.bundle == (parent != nil)
+            else { throw Problem("压缩清单无效。") }
+        guard scan.report.candidates > 0 else { throw NoSavings() }
         let fm = FileManager.default
         var canDiscard = true
         var stage: URL?
@@ -346,7 +367,7 @@ enum Service {
         }
         if !ok && (copy != nil || receipt.entries.isEmpty) { throw Problem(r.errorText) }
         guard !receipt.entries.isEmpty else {
-            throw Problem("未替换文件。文件可能已变化、被占用、标签不兼容或实际节省不足 10%。")
+            throw NoSavings()
         }
         if let copy {
             phase("校验副本签名")
@@ -368,6 +389,7 @@ enum Service {
                 throw Problem("导出失败：\(String(cString: strerror(errno)))")
             }
         }
+        receipt.beforeBytes = scan.report.allocated
         receipt.skipped = max(0, scan.report.candidates - Int64(receipt.entries.count))
         receipt.device = r.device
         receipt.root = r.rootID

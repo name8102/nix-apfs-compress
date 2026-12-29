@@ -8,7 +8,7 @@ extern "C" {
 
 typedef struct {
     int64_t files, allocated, compressed, compressedBytes, recentBytes;
-    int64_t tested, candidates, saving, coldSaving, locked, shared, errors, skipped;
+    int64_t candidates, saving, shared, errors, skipped;
     bool canWrite, bundle;
     int32_t device;
     uint64_t rootID;
@@ -30,7 +30,7 @@ void ac_release(ACPlan *plan);
 // Cross-check all open inodes on the target device, independent of path rendering.
 bool ac_passive(int pid, const char *app, const char *file, uint32_t device, uint64_t inode, bool mapped, bool readOnly);
 bool ac_busy(const ACPlan *plan, const uint64_t *inodes, int count);
-// A null plan inventories metadata only. An estimate populates an in-memory
+// A null plan inventories metadata only. A preparation pass builds an in-memory
 // allowlist; a write can never add entries. Bundle exports require a NEW path.
 bool ac_scan(const char *path, ACPlan *plan, int days, bool writable, ACReport *report,
              ACProgress progress, ACGroup group, ACMarker marker);

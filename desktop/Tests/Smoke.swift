@@ -115,7 +115,62 @@ struct Smoke {
         print("Exchange guards: ctime-only drift, changed labels and restored-mtime writes distinguished")
     }
 
-    static func main() throws {
+    @MainActor
+    static func batch(_ work: URL) async throws {
+        var items = [Target]()
+        for i in 1...3 {
+            let folder = work.appendingPathComponent("Batch \(i)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(repeating: 70, count: 500_007 * i).write(to: folder.appendingPathComponent("file"))
+            var item = Target.make(folder.path, .folders)
+            item.policy = Policy(days: 0, writable: true)
+            item.scan = try Service.scan(item.path)
+            items.append(item)
+        }
+        // No receipt or UI state is needed to see compression on a later scan.
+        let original = Totals(items)
+        try expect(original.compressed == 0 && original.fraction == 0, "initial status")
+        let held = try FileHandle(forUpdating: URL(fileURLWithPath: items[1].path + "/file"))
+        let queue = Batch(selected: items)
+        let result = await queue.execute(stop: { false }) { item, _ in
+            let outcome = try Service.compress(item)
+            return (outcome.receipt, outcome.warning)
+        }
+        try held.close()
+        try expect(result.completed == 2 && result.issues == 1 && result.saving > 0, "independent batch failures")
+        for i in items.indices { items[i].scan = try Service.scan(items[i].path) }
+        let current = Totals(items)
+        try expect(current.compressed == 2 && current.compressedFiles == 2 && current.measured == 3, "compressed counts")
+        try expect(current.saving == result.saving && current.saving + current.allocated == original.allocated,
+                   "live block baseline")
+        try expect(current.fraction == Double(result.saving) / Double(original.allocated), "weighted savings")
+        try expect(items.filter(CompressionFilter.plain.matches).count == 1, "uncompressed filter")
+        try expect(items.filter(CompressionFilter.compressed.matches).count == 2, "compressed filter")
+        try expect(items[0].scan?.groups.first?.saving == items[0].scan?.report.saving, "live grouped bytes")
+        var parent = Target.make(work.path, .folders)
+        parent.scan = try Service.scan(work.path)
+        let union = Totals(items + [parent])
+        try expect(union.measured == 1 && union.overlapping == 3 && union.saving == parent.scan?.report.saving,
+                   "overlapping roots counted once")
+        let retry = await Batch(selected: items).execute(stop: { false }) { item, _ in
+            let value = try Service.compress(item)
+            return (value.receipt, value.warning)
+        }
+        try expect(retry.completed == 1 && retry.skipped == 2 && retry.issues == 0, "no repeated credit")
+        var stop = false
+        let halted = await queue.execute(stop: { stop }) { _, i in
+            try expect(i == 0, "advanced after stopping")
+            stop = true
+            return (result.entries[0].receipt!, nil)
+        }
+        try expect(halted.completed == 1 && halted.skipped == 2, "stop between items")
+        let denied = await queue.execute(stop: { false }) { _, _ in throw AuthorizationStopped(timeout: false) }
+        try expect(denied.issues == 1 && denied.skipped == 2, "no retry after cancelled authorization")
+        print("Batch: verified selection, savings, partial failure, retry, overlap and stop")
+    }
+
+    @MainActor
+    static func main() async throws {
         try expect(!Admin.trustedLocation("/tmp/apfs-compact-once"), "writable helper")
         var output = Admin.Output(receipt: Receipt(path: "/Applications/Fixture.app", copy: false))
         output.accept("S /private/var/tmp/.apfs-exchange-abcd1234 123 456")
@@ -143,8 +198,8 @@ struct Smoke {
         try fm.createDirectory(at: nested, withIntermediateDirectories: false)
         try data.write(to: nested.appendingPathComponent("binary"))
         let policy = Policy(days: 0, writable: true)
-        try expect(try Service.scan(tree.path, policy: Policy()).report.saving == 0, "recent files")
-        try expect(try Service.scan(tree.path, policy: Policy(days: 0)).report.saving == 0, "writable files")
+        try expect(try Service.scan(tree.path, policy: Policy()).report.candidates == 0, "recent files")
+        try expect(try Service.scan(tree.path, policy: Policy(days: 0)).report.candidates == 0, "writable files")
         do {
             _ = try Service.scan(tree.path, policy: policy) { _, _ in false }
             throw Problem("cancelled scan produced a plan")
@@ -164,7 +219,7 @@ struct Smoke {
         do {
             try Service.requireIdle("/nonmatching-path", scan: scan)
             throw Problem("open inode not detected")
-        } catch let p as Problem where p.message.contains("试压清单") {}
+        } catch let p as Problem where p.message.contains("压缩清单") {}
         try held.close()
         let writing = try FileHandle(forUpdating: changed)
         try expect(try Service.usage(tree.path).writable.contains(changed.path), "writable mode")
@@ -183,7 +238,9 @@ struct Smoke {
         earlier.entries = [more: earlier.saving]
         try expect(try Service.scan(tree.path, receipt: earlier).remaining == earlier.saving, "block count decreased")
         try FileHandle(forUpdating: untouched).close()
-        try expect(try Service.scan(tree.path, receipt: receipts[0]).remaining == 0, "writable open")
+        let changedState = try Service.scan(tree.path, receipt: receipts[0])
+        try expect(changedState.remaining == 0 && changedState.report.saving == 0 && changedState.report.compressed == 0,
+                   "writable open must clear live savings")
         try expect(try Data(contentsOf: untouched) == data, "writable open content")
         let moved = work.appendingPathComponent("moved")
         try fm.moveItem(at: tree, to: moved)
@@ -276,6 +333,7 @@ struct Smoke {
         print("Signed app: verified \(exported.receipt.saving) bytes, copy launched")
         let history = ac_activity(tree.path) { true }
         try expect(!history.complete, "cancelled replay")
+        try await batch(work)
         print("OK")
     }
 }
