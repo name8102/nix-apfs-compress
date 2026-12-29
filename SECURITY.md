@@ -1,14 +1,23 @@
 # Safety and private reports
 
-The current 0.9 candidate is the only maintained line.
+The maintained versions are APFS Compact 0.5.2 and the 0.9 Nix/CLI candidate.
 If you suspect an integrity failure, contact the maintainer privately.
 If you need a private channel, open an issue asking for one without
 including details of the problem. GitHub issues are public.
-In private, share the revision, redacted `doctor` output and a disposable reproducer.
+In private, share the revision, macOS version and a disposable reproducer.
+For Nix issues include redacted `doctor` output. For desktop issues include
+the app version and build number, not unredacted receipts or exchange logs.
 Never include tokens, full launchd environments, Nix configuration or key files.
 
 ## Boundaries
 
+- The [desktop ZIP](desktop/README.md#download-and-install) is ad hoc signed
+  and not notarized. Its checksum detects a mismatched download, not publisher
+  identity. It contains no privileged worker. If macOS blocks it, build from
+  reviewed source rather than weakening system protections.
+- Compress only applications you already trust. A pre-existing signature
+  defect may be preserved on a user-owned app; compression does not fix the
+  defect or guarantee that the app will launch. Keep the original until tested.
 - Keep normal Nix signature and trust policy. Only the system-installed Nix
   package is suitable for privileged Store maintenance. Do not run code from a writable
   checkout, an archive, or an unreviewed fork with sudo.

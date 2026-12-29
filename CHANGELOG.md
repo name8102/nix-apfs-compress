@@ -1,5 +1,23 @@
 # Changes
 
+## APFS Compact 0.5.2 — 2026-12-29
+
+First [desktop release](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)
+for Apple silicon, macOS 14.4 or later. The GUI is versioned independently
+of the Nix module and CLI below.
+
+- Inspect installed apps, development caches and arbitrary folders. Compare
+  current allocated space, savings and percentages, then recheck past operations.
+- Compress eligible user-owned apps at their existing paths or export a
+  separate copy. Compare contents and metadata, preserve the original
+  signature status, and move the original to Trash after a verified swap.
+- Skip already-compressed apps in batches. Test the saving threshold in
+  memory before writing temporary output. Stack details below the list in
+  narrow windows without losing the selection.
+- Ship a standalone, ad hoc signed ZIP without a privileged helper. The
+  [optional local build](desktop/README.md#enabling-one-time-authorization)
+  can authorize one fixed batch of eligible administrator-owned apps.
+
 ## 0.9.0rc4 — private candidate
 
 - Finalize private APFS files and directories on their open descriptors.

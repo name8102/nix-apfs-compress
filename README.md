@@ -6,7 +6,13 @@
 
 [中文说明](README.zh-CN.md) · [How it works](docs/benchmarks.md#path-through-the-system) · [Benchmarks](docs/benchmarks.md) · [Maintenance](docs/usage.md)
 
-For a standalone Mac app to analyze folders, compact cold files and compress installed apps in place, see [APFS Compact](desktop/README.md). No Nix installation required.
+## APFS Compact for Mac
+
+**[Download APFS Compact 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)** · [Desktop guide](desktop/README.md) · [中文指南](desktop/README.zh-CN.md)
+
+See how much space apps and folders already save, select several items to compress, then check how much is still compressed after an update. The standalone app needs **Apple silicon and macOS 14.4+**, not Nix. Its interface is in Simplified Chinese.
+
+The ZIP is ad hoc signed, not notarized. You can also [build locally](desktop/README.md#build-and-try). It replaces eligible apps you own and sends the originals to Trash. The ZIP has no administrator worker; root-owned apps are export-only. The Nix Store is read-only in the GUI. The instructions below are for the separate Nix tools.
 
 ## Try it on one package
 

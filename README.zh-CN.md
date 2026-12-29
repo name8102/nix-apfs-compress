@@ -6,7 +6,13 @@
 
 [English](README.md) · [实现原理](docs/nix35.md) · [性能实测](docs/benchmarks.md) · [操作指南](docs/usage.zh-CN.md)
 
-想用图形界面分析任意目录、压缩静态文件或直接压缩已安装的应用？试试独立的 [APFS Compact](desktop/README.md)，不需要安装 Nix。
+## APFS Compact 图形界面
+
+**[下载 APFS Compact 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2)** · [安装、使用与恢复](desktop/README.zh-CN.md)
+
+查看应用和目录已经节省的空间，批量压缩，更新后再复查还保留了多少收益。适用于 **Apple 芯片 Mac、macOS 14.4 及以上**，简体中文界面，不需要 Nix。
+
+下载包采用临时签名，未经 Apple 公证，也可[从源码构建](desktop/README.zh-CN.md#本机构建)。符合条件的自有应用会原位替换，原件移入废纸篓。下载包不含管理员工具，root 所有的应用仅可导出副本。图形界面对 Nix Store 只做分析，下面的操作使用独立的 Nix 工具。
 
 ## 先试压一个包
 

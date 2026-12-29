@@ -1,23 +1,66 @@
 # APFS Compact for macOS
 
-A standalone, local SwiftUI app. The UI is in Simplified Chinese. It uses the
-same encoder and checked cold-file exchange as the CLI. No daemon, login
-item, Python or network service is required at runtime. An optional one-shot
-worker handles certain administrator-owned apps. The Nix Store is
-**analysis only**. There is no Steam game or Workshop integration.
+[中文指南](README.zh-CN.md) · [Release 0.5.2](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2) · [Recovery](#interrupted-application-exchanges)
+
+See what's compressed, compact apps and infrequently changed files, and
+recheck savings after normal use. macOS reads compressed files directly.
+The interface is in Simplified Chinese. No Nix, Python, login item or
+network service is required. The Nix Store is **analysis only**.
+There is no Steam game or Workshop integration.
+
+## Download and install
+
+**Apple silicon · macOS 14.4 or later · 4 KiB APFS for writes.**
+Download `APFS-Compact-0.5.2-arm64.zip` and `SHA256SUMS` from the
+[same release](https://github.com/name8102/nix-apfs-compress/releases/tag/apfs-compact-v0.5.2).
+In the download directory run:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+```
+
+Expect `APFS-Compact-0.5.2-arm64.zip: OK`. Unzip and move **APFS Compact.app**
+to Applications. The ZIP is ad hoc signed, **not** Developer ID signed or
+notarized. If macOS blocks it, [build from source](#build-and-try).
+The ZIP has **no administrator worker**: root-owned apps can be analyzed
+or exported, not replaced. For that capability use the
+[local admin build](#enabling-one-time-authorization) instead.
+
+To upgrade, finish the queue, quit and replace only APFS Compact.app.
+Keep the same build type and signing identity if you already use a local
+admin build. The ZIP does not carry your local privileges or signing identity.
+Receipts and settings live outside the bundle.
+
+## First run
+
+1. Review current usage in **应用程序** or press **⌘O** to add a folder.
+   Scanning does not start compression. **已节省** is an estimate of
+   existing savings, not how much more can be saved.
+2. Quit the target app and its helpers. Select **压缩应用…** to review the
+   replacement, or **导出压缩副本…** to keep the original in place.
+   A successful replacement moves the original to Trash. Test the new app
+   before discarding its original. For folders, stop writers and back up
+   anything important: files are replaced individually, not moved to Trash.
+3. Use **压缩记录 → 复查留存** to see how much of that operation still holds.
+   In a narrow window, details move below the list and the percentage may
+   appear under **已节省**.
 
 ## Build and try
 
-On an Apple Silicon Mac with Xcode Command Line Tools and a macOS 14+ SDK:
+On an Apple silicon Mac with recent Xcode Command
+Line Tools, build the release tag (or start from the release's source ZIP):
 
 ```sh
-desktop/build.sh test
+git clone --branch apfs-compact-v0.5.2 --depth 1 https://github.com/name8102/nix-apfs-compress.git
+cd nix-apfs-compress
 desktop/build.sh
 open "build/desktop/APFS Compact.app"
 ```
 
-Builds are for local use, not notarized for distribution.
-The smoke test constructs a disposable directory and signed application on
+With an extracted source ZIP, skip the clone and run the last two commands
+from the extracted root. Local builds are not notarized.
+
+The optional `desktop/build.sh test` constructs a disposable directory and signed application on
 the local 4 KiB APFS volume. It checks writable opens, busy files, hard links,
 changed files, nested bundles, receipt round trips, signature verification,
 launch, refusal to overwrite an existing export, occupied app rejection,

@@ -1,5 +1,8 @@
 # nix-apfs-compress 0.9.0rc4
 
+These notes cover the Nix and CLI candidate only. For the separately versioned
+Mac app, see [APFS Compact downloads and installation](../desktop/README.md#download-and-install).
+
 A release candidate for multi-user Nix on Apple Silicon Macs with APFS.
 The nix-darwin module is opt-in. It changes the privileged daemon, not the
 client, and does not start a migration or a background job.

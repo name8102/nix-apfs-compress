@@ -1,7 +1,8 @@
 # Licensing and attribution
 
 Independent original code and documentation are covered by the [MIT license](LICENSE).
-This includes the standalone CLI, APFS codec and Darwin packaging.
+This includes APFS Compact, the standalone CLI, APFS codec and Darwin packaging.
+The desktop ZIP includes the MIT license inside the app and no Nix binary.
 
 [Nix](https://github.com/NixOS/nix/tree/2.35.6) is by Eelco Dolstra and the
 Nix contributors. The upstream source, excerpts and modifications to upstream

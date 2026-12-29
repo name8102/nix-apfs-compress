@@ -1,5 +1,29 @@
 # Development and release checks
 
+## APFS Compact
+
+The desktop app has its own [version and deployment target](desktop/Info.plist).
+Do not bump the Nix/CLI version for a desktop-only release.
+
+1. Run `desktop/build.sh test` on an Apple silicon Mac with 4 KiB APFS and
+   recent Command Line Tools. Check a narrow window, a multi-selection and
+   a disposable app exchange. No administrator privileges are needed.
+2. Update the app version and build number, [changes](CHANGELOG.md), download
+   links and [English](desktop/README.md) and [Chinese](desktop/README.zh-CN.md)
+   guides. Commit, then run `desktop/release.sh` from a clean checkout.
+   It builds a Git archive with no personal signing pin, embeds the source
+   commit, verifies the **extracted** ZIP and writes the ZIP and `SHA256SUMS`
+   to `dist/desktop/$(git rev-parse HEAD)/`. Never upload `build/desktop`,
+   a local administrator build, a certificate or a worker.
+3. Review the diff, run `gitleaks git --redact --log-opts=--all` and check
+   the **APFS Compact** workflow on the release commit. It runs tests and
+   packaging only, never publishes. With maintainer approval, tag that
+   commit `apfs-compact-v<version>` and publish the two matching files.
+   State the signing and worker limitations. Download both again and run
+   `shasum -a 256 -c SHA256SUMS` in an empty download directory.
+
+## Nix and CLI
+
 Use an unprivileged Apple Silicon Mac, APFS, Xcode Command Line Tools and
 multi-user Nix with flakes enabled. The lock file pins nixpkgs and nix-darwin.
 Do not use a production Store as a test target.
@@ -36,7 +60,7 @@ to check the expected plist change and rehearse stock → patched → stock →
 patched in the GUI launchd domain. This requires a logged-in session.
 Do not use `--cross-uid` without permission: it submits a real system build.
 
-## Candidate checklist
+### Nix and CLI candidate checklist
 
 1. Review the complete history, author metadata, issue templates and
    [licensing split](NOTICE.md). Scan with `gitleaks git --redact --log-opts=--all`.
