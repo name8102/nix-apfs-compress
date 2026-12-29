@@ -6,6 +6,8 @@
 
 [English](README.md) · [实现原理](docs/nix35.md) · [性能实测](docs/benchmarks.md) · [操作指南](docs/usage.zh-CN.md)
 
+想用图形界面分析任意目录、压缩静态文件或导出签名应用的压缩副本？试试独立的 [APFS Compact](desktop/README.md)，不需要安装 Nix。
+
 ## 先试压一个包
 
 下面两行会构建命令行工具，再用它试压自身的临时副本。不用克隆仓库、不用 sudo，也不用切换系统。

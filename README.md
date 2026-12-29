@@ -6,6 +6,8 @@
 
 [中文说明](README.zh-CN.md) · [How it works](docs/benchmarks.md#path-through-the-system) · [Benchmarks](docs/benchmarks.md) · [Maintenance](docs/usage.md)
 
+For a standalone Mac app to analyze folders, compact cold files and export compressed copies of signed apps, see [APFS Compact](desktop/README.md). No Nix installation required.
+
 ## Try it on one package
 
 Build the CLI and let it compress a temporary copy of itself. No clone, sudo or daemon change required.
