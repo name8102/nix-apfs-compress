@@ -31,6 +31,7 @@ mkdir -p "$out/once"
 /usr/bin/clang++ "${flags[@]}" -c desktop/Engine.cc -o "$out/Engine.o"
 /usr/bin/clang++ "${flags[@]}" -fobjc-arc -c desktop/Activity.mm -o "$out/Activity.o"
 swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Signature.swift desktop/Batch.swift desktop/Discovery.swift desktop/Replacement.swift desktop/Admin.swift
+       desktop/Browser.swift desktop/Statistics.swift desktop/App.swift
        "$out/Engine.o" "$out/Activity.o" "$out/AdminLaunch.o" -lc++ -lcompression -lz -lsqlite3 -framework CoreServices)
 if [[ "${1:-}" == test ]]; then
     if "$once" single Fixture.app 1 2 3 >/dev/null; then
@@ -39,13 +40,13 @@ if [[ "${1:-}" == test ]]; then
     fi
     /usr/bin/clang++ "${flags[@]}" desktop/Tests/Session.cc -lcompression -lz -o "$out/test-session"
     "$out/test-session"
-    /usr/bin/swiftc "${swift[@]}" desktop/Tests/Smoke.swift -o "$out/test"
+    /usr/bin/swiftc "${swift[@]}" -D TESTING desktop/Tests/{Smoke,Layout}.swift -o "$out/test"
     exec "$out/test"
 fi
 sign "$once" io.github.name8102.APFSCompact.once
 app="$out/APFS Compact.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-/usr/bin/swiftc "${swift[@]}" desktop/Browser.swift desktop/Statistics.swift desktop/App.swift -o "$app/Contents/MacOS/APFSCompact"
+/usr/bin/swiftc "${swift[@]}" -o "$app/Contents/MacOS/APFSCompact"
 info="$app/Contents/Info.plist"
 cp desktop/Info.plist "$info"
 hash=$(/usr/bin/shasum -a 256 "$once" | cut -d' ' -f1)

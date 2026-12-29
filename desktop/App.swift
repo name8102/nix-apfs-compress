@@ -1,13 +1,14 @@
 import SwiftUI
 import AppKit
 
+#if !TESTING
 @main
+#endif
 struct CompactApp: App {
     @StateObject private var model = Browser()
     var body: some Scene {
         Window("APFS Compact", id: "main") {
             WorkspaceView(model: model)
-                .frame(minWidth: 1050, minHeight: 580)
                 .task { await model.start() }
                 .onChange(of: model.writing) { _, writing in
                     for window in NSApp.windows where window.canBecomeMain {
@@ -15,6 +16,7 @@ struct CompactApp: App {
                     }
                 }
         }
+        .windowResizability(.contentMinSize)
         .defaultSize(width: 1230, height: 750)
         .commands {
             CommandGroup(after: .newItem) {
@@ -43,6 +45,8 @@ struct WorkspaceView: View {
     @ObservedObject var model: Browser
 
     var body: some View {
+        let objects = model.visible
+        let chosen = objects.filter { model.selection.contains($0.id) }
         NavigationSplitView {
             List(selection: $model.section) {
                 Section("发现") {
@@ -63,12 +67,29 @@ struct WorkspaceView: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                if model.section == .history {
-                    history
-                } else {
-                    HSplitView {
-                        listing.frame(minWidth: 505, idealWidth: 660, maxWidth: .infinity, maxHeight: .infinity)
-                        inspector.frame(minWidth: 330, idealWidth: 372, maxWidth: 500, maxHeight: .infinity)
+                GeometryReader { space in
+                    // Don't let a remembered inspector width push either edge offscreen.
+                    let width = space.size.width
+                    let listMinimum: CGFloat = 505
+                    let inspectorMinimum: CGFloat = 330
+                    let inspectorRoom = width - listMinimum - 1
+                    if model.section == .history {
+                        history(compact: width < 600)
+                    } else if inspectorRoom >= inspectorMinimum {
+                        HSplitView {
+                            listing(objects, chosen: chosen, compact: false)
+                                .frame(minWidth: listMinimum, idealWidth: 660, maxWidth: .infinity, maxHeight: .infinity)
+                            inspector(chosen, stacked: false)
+                                .frame(minWidth: inspectorMinimum, idealWidth: min(372, inspectorRoom),
+                                       maxWidth: min(500, inspectorRoom), maxHeight: .infinity)
+                        }
+                    } else {
+                        VSplitView {
+                            listing(objects, chosen: chosen, compact: width < listMinimum)
+                                .frame(maxWidth: .infinity, minHeight: 245, idealHeight: 365, maxHeight: .infinity)
+                            inspector(chosen, stacked: true)
+                                .frame(maxWidth: .infinity, minHeight: 145, idealHeight: 260, maxHeight: .infinity)
+                        }
                     }
                 }
                 Divider()
@@ -78,10 +99,10 @@ struct WorkspaceView: View {
             .toolbar {
                 ToolbarItemGroup {
                     if model.section != .history {
-                        Button { model.scan(model.visible) } label: {
+                        Button { model.scan(objects) } label: {
                             Label("刷新占用", systemImage: "arrow.clockwise")
                         }
-                        .disabled(model.busy || model.visible.isEmpty)
+                        .disabled(model.busy || objects.isEmpty)
                         .help("刷新当前列表")
                     }
                     Button { model.choose() } label: { Label("添加目录", systemImage: "folder.badge.plus") }
@@ -89,6 +110,7 @@ struct WorkspaceView: View {
                 }
             }
         }
+        .frame(minWidth: 600, minHeight: 540)
         .dropDestination(for: URL.self) { urls, _ in
             model.open(urls)
             return !urls.isEmpty
@@ -142,15 +164,13 @@ struct WorkspaceView: View {
         .font(.callout).padding(.horizontal, 14).frame(height: 36)
     }
 
-    var listing: some View {
-        let objects = model.visible
-        let chosen = model.selected
-        return VStack(spacing: 0) {
-            Overview(items: objects)
+    func listing(_ objects: [Target], chosen: [Target], compact: Bool) -> some View {
+        VStack(spacing: 0) {
+            Overview(items: objects, compact: compact)
             Divider()
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("筛选名称或路径", text: $model.query).textFieldStyle(.plain)
+                TextField(compact ? "筛选" : "筛选名称或路径", text: $model.query).textFieldStyle(.plain)
                 if !model.query.isEmpty {
                     Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                 }
@@ -164,20 +184,26 @@ struct WorkspaceView: View {
             Divider()
             Table(objects, selection: $model.selection) {
                 TableColumn("名称 / 状态") { item in TargetLabel(item: item) }
-                    .width(min: 158, ideal: 236)
+                    .width(min: compact ? 118 : 158, ideal: compact ? 164 : 236)
                 TableColumn("占用") { item in
                     Text(item.scan.map { bytes($0.report.allocated) } ?? "—")
                         .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                 }.width(min: 80, ideal: 96, max: 125)
                 TableColumn("已节省") { item in
-                    Text(item.scan.map { bytes($0.report.saving) } ?? "—")
-                        .foregroundStyle((item.scan?.report.saving ?? 0) > 0 ? Color.teal : .secondary)
-                        .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(item.scan.map { bytes($0.report.saving) } ?? "—")
+                            .foregroundStyle((item.scan?.report.saving ?? 0) > 0 ? Color.teal : .secondary)
+                        if compact, let scan = item.scan {
+                            Text(percentage(scan.report.fraction)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                 }.width(min: 80, ideal: 96, max: 125)
-                TableColumn("比例") { item in
-                    Text(item.scan.map { percentage($0.report.fraction) } ?? "—")
-                        .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
-                }.width(min: 60, ideal: 69, max: 86)
+                if !compact {
+                    TableColumn("比例") { item in
+                        Text(item.scan.map { percentage($0.report.fraction) } ?? "—")
+                            .monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+                    }.width(min: 60, ideal: 69, max: 86)
+                }
             }
             .contextMenu(forSelectionType: String.self) { ids in
                 let list = objects.filter { ids.contains($0.id) }
@@ -228,53 +254,58 @@ struct WorkspaceView: View {
         }
     }
 
-    @ViewBuilder var inspector: some View {
-        let chosen = model.selected
+    @ViewBuilder func inspector(_ chosen: [Target], stacked: Bool) -> some View {
         if chosen.count > 1 {
-            SelectionInspector(model: model, items: chosen)
+            SelectionInspector(model: model, items: chosen, stacked: stacked)
         } else if let item = chosen.first {
-            Inspector(model: model, item: item).id(item.id)
+            Inspector(model: model, item: item, stacked: stacked).id(item.id)
         } else {
             ContentUnavailableView("选择项目", systemImage: "sidebar.right",
                                    description: Text("按住 ⌘ 或 ⇧ 可多选"))
         }
     }
 
-    @ViewBuilder var history: some View {
+    @ViewBuilder func history(compact: Bool) -> some View {
         if model.records.isEmpty {
             ContentUnavailableView("还没有压缩记录", systemImage: "clock.arrow.circlepath",
                 description: Text("压缩后可复查节省的空间"))
         } else {
             List(model.records) { entry in
-                HStack(alignment: .top, spacing: 15) {
-                    Image(systemName: entry.copy ? "app.badge.checkmark" : "folder").font(.title).foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(URL(fileURLWithPath: entry.path).lastPathComponent).font(.headline)
-                        Text(entry.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                        Text("\(entry.date.formatted()) · \(entry.entries.count) 个文件").font(.caption).foregroundStyle(.secondary)
-                        HStack {
-                            Text((entry.copy ? "副本节省 " : "本次节省 ") + bytes(entry.saving))
-                            if let before = entry.beforeBytes, before > 0 {
-                                Text(percentage(Double(entry.saving) / Double(before))).foregroundStyle(.teal)
+                let row = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                                  : AnyLayout(HStackLayout(alignment: .top, spacing: 15))
+                row {
+                    HStack(alignment: .top, spacing: 15) {
+                        Image(systemName: entry.copy ? "app.badge.checkmark" : "folder").font(.title).foregroundStyle(.tint)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(URL(fileURLWithPath: entry.path).lastPathComponent).font(.headline)
+                            Text(entry.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text("\(entry.date.formatted()) · \(entry.entries.count) 个文件").font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Text((entry.copy ? "副本节省 " : "本次节省 ") + bytes(entry.saving))
+                                if let before = entry.beforeBytes, before > 0 {
+                                    Text(percentage(Double(entry.saving) / Double(before))).foregroundStyle(.teal)
+                                }
+                            }.fontWeight(.medium)
+                            if !entry.copy && entry.path.lowercased().hasSuffix(".app") {
+                                Text("原件在废纸篓中仍占空间").font(.caption).foregroundStyle(.secondary)
                             }
-                        }.fontWeight(.medium)
-                        if !entry.copy && entry.path.lowercased().hasSuffix(".app") {
-                            Text("原件在废纸篓中仍占空间").font(.caption).foregroundStyle(.secondary)
+                            if let status = entry.sourceSignature {
+                                Text(status.label).font(.callout).foregroundStyle(.secondary)
+                            }
+                            if entry.skipped > 0 {
+                                Text("跳过 \(entry.skipped) 个文件").font(.callout).foregroundStyle(.secondary)
+                            }
+                            if let text = model.retained[entry.id] { Text(text).foregroundStyle(.teal) }
                         }
-                        if let status = entry.sourceSignature {
-                            Text(status.label).font(.callout).foregroundStyle(.secondary)
-                        }
-                        if entry.skipped > 0 {
-                            Text("跳过 \(entry.skipped) 个文件").font(.callout).foregroundStyle(.secondary)
-                        }
-                        if let text = model.retained[entry.id] { Text(text).foregroundStyle(.teal) }
                     }
-                    Spacer()
-                    if let original = entry.originalInTrash {
-                        Button("查看原件") { reveal(original) }.help("在废纸篓中显示")
-                    }
-                    Button("显示") { reveal(entry.path) }
-                    Button("复查留存") { model.check(entry) }.disabled(model.busy)
+                    if !compact { Spacer() }
+                    HStack(spacing: 15) {
+                        if let original = entry.originalInTrash {
+                            Button("查看原件") { reveal(original) }.help("在废纸篓中显示")
+                        }
+                        Button("显示") { reveal(entry.path) }
+                        Button("复查留存") { model.check(entry) }.disabled(model.busy)
+                    }.fixedSize()
                 }
                 .buttonStyle(.borderless)
                 .accessibilityElement(children: .contain)
@@ -325,6 +356,7 @@ func reveal(_ path: String) {
 struct Inspector: View {
     @ObservedObject var model: Browser
     let item: Target
+    let stacked: Bool
 
     var body: some View {
         ScrollView {
@@ -339,6 +371,7 @@ struct Inspector: View {
                     Button { reveal(item.path) } label: { Image(systemName: "arrow.up.forward.square") }
                         .buttonStyle(.plain).help("在访达中显示")
                 }
+                if stacked { actions }
                 Text(item.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 if let failure = item.failure { Text(failure).foregroundStyle(.orange) }
                 if let scan = item.scan {
@@ -351,7 +384,7 @@ struct Inspector: View {
                 if !item.app && (item.scan?.report.canWrite ?? true) {
                     DirectoryPolicy(model: model, items: [item])
                 }
-                actions
+                if !stacked { actions }
                 Divider()
                 evidence
                 if let scan = item.scan, !item.app && !scan.groups.isEmpty { breakdown(scan) }

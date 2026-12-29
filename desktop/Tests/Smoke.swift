@@ -499,6 +499,7 @@ struct Smoke {
         let history = ac_activity(tree.path) { true }
         try expect(!history.complete, "cancelled replay")
         try await batch(work)
+        try checkWorkspaceLayout()
         print("OK")
     }
 }

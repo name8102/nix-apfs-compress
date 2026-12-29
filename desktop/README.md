@@ -26,7 +26,8 @@ extended attributes. It exercises status-time changes with and without real
 changes to bytes or labels, including writes with the original mtime restored.
 It tests passive resource reads, conflicting memory mappings, live savings,
 parallel copy cancellation, changed leaves, and batch failure isolation
-without requesting administrator access.
+without requesting administrator access. It also resizes an offscreen workspace
+from 1230 to 600 points and back, checking pane bounds and selection.
 
 ### Keeping App Management access across updates
 

@@ -10,17 +10,19 @@ private let savingsHelp = "按压缩文件还原后的分配块估算。节省�
 
 struct Overview: View {
     let items: [Target]
+    let compact: Bool
     var body: some View {
         let sum = Totals(items)
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 18) {
+            HStack(spacing: compact ? 9 : 18) {
                 metric("已压缩 / 已统计", "\(sum.compressed) / \(sum.measured)")
                 metric("当前占用", sum.measured > 0 ? bytes(sum.allocated) : "—")
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("已节省").foregroundStyle(.secondary).font(.caption)
+                    Text(compact && sum.measured > 0 ? "已节省 · " + percentage(sum.fraction) : "已节省")
+                        .foregroundStyle(.secondary).font(.caption)
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(sum.measured > 0 ? bytes(sum.saving) : "—").font(.title3.weight(.semibold))
-                        if sum.measured > 0 {
+                        if !compact && sum.measured > 0 {
                             Text(percentage(sum.fraction)).font(.callout.weight(.medium))
                         }
                     }.foregroundStyle(.teal)
@@ -68,21 +70,19 @@ struct Footprint: View {
 struct SelectionInspector: View {
     @ObservedObject var model: Browser
     let items: [Target]
+    let stacked: Bool
     var body: some View {
         let totals = Totals(items)
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
                 Label("已选 \(items.count) 项", systemImage: "checkmark.circle").font(.title3.bold())
+                if stacked { actions }
                 if totals.measured > 0 { Footprint(totals: totals) }
                 if totals.measured != items.count {
                     Text("已统计 \(totals.measured) 项" + (totals.overlapping > 0 ? " · 排除重叠目录" : ""))
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                HStack {
-                    Button("批量压缩…") { model.request(items) }
-                        .buttonStyle(.borderedProminent)
-                    Button("刷新所选") { model.scan(items) }
-                }.disabled(model.busy)
+                if !stacked { actions }
                 if items.contains(where: { !$0.app && $0.scan?.report.canWrite != false }) {
                     DirectoryPolicy(model: model, items: items)
                 }
@@ -98,6 +98,14 @@ struct SelectionInspector: View {
                 }
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
         }.background(.background.secondary)
+    }
+
+    private var actions: some View {
+        HStack {
+            Button("批量压缩…") { model.request(items) }
+                .buttonStyle(.borderedProminent)
+            Button("刷新所选") { model.scan(items) }
+        }.disabled(model.busy)
     }
 }
 
