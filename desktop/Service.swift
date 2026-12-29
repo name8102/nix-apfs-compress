@@ -132,7 +132,10 @@ enum Service {
         return {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            guard process.terminationReason == .exit else { throw Problem("系统检查意外终止。") }
+            guard process.terminationReason == .exit else {
+                let name = URL(fileURLWithPath: tool).lastPathComponent
+                throw Problem("\(name) 意外终止（信号 \(process.terminationStatus)）。")
+            }
             return (process.terminationStatus, data)
         }
     }

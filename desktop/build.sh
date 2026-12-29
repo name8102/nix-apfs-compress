@@ -43,8 +43,9 @@ if [[ "${1:-}" == test ]]; then
     fi
     /usr/bin/clang++ "${flags[@]}" desktop/Tests/Session.cc -lcompression -lz -o "$out/test-session"
     "$out/test-session"
+    /usr/bin/clang -O2 -Wall -Wextra -Werror desktop/Tests/Fixture.c -o "$out/fixture"
     /usr/bin/swiftc "${swift[@]}" -D TESTING desktop/Tests/{Smoke,Layout}.swift -o "$out/test"
-    exec "$out/test"
+    exec "$out/test" "$out/fixture"
 fi
 sign "$once" io.github.name8102.APFSCompact.once
 app="$out/APFS Compact.app"

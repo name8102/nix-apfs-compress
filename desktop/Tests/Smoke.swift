@@ -6,6 +6,12 @@ func expect(_ predicate: @autoclosure () throws -> Bool, _ reason: String) throw
 
 @main
 struct Smoke {
+    static func launchFixture(_ path: String, bytes: Int) throws {
+        let result = try Service.output(path + "/Contents/MacOS/Fixture",
+                                        [path + "/Contents/Resources/resource.dat"])
+        try expect(result == Data("\(bytes)\n".utf8), "launched app could not read its resource")
+    }
+
     static func checkMappings(_ app: URL, _ resource: URL) throws {
         let file = try FileHandle(forUpdating: resource)
         defer { try? file.close() }
@@ -294,6 +300,8 @@ struct Smoke {
 
     @MainActor
     static func main() async throws {
+        setbuf(stdout, nil)
+        try expect(CommandLine.arguments.count == 2, "expected test fixture executable")
         try expect(!Admin.trustedLocation("/tmp/apfs-compact-once"), "writable helper")
         var output = Admin.Output(receipt: Receipt(path: "/Applications/Fixture.app", copy: false))
         output.accept("S /private/var/tmp/.apfs-exchange-abcd1234 123 456")
@@ -389,7 +397,7 @@ struct Smoke {
         let bundle = work.appendingPathComponent("Fixture.app")
         let macOS = bundle.appendingPathComponent("Contents/MacOS")
         try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
-        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: macOS.appendingPathComponent("Fixture"))
+        try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[1]), to: macOS.appendingPathComponent("Fixture"))
         let plist = ["CFBundleIdentifier": "local.apfsfixture", "CFBundleExecutable": "Fixture",
                      "CFBundlePackageType": "APPL", "CFBundleVersion": "1"]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
@@ -402,6 +410,8 @@ struct Smoke {
                 .write(to: bundle.appendingPathComponent("Contents/Resources/part-\(i)"))
         }
         _ = try Service.output("/usr/bin/codesign", ["-fs", "-", bundle.path])
+        try launchFixture(bundle.path, bytes: data.count)
+        print("Original app: signed executable read its resource")
         try expect(try !Service.scan(macOS.path).report.canWrite, "bundle interior")
         let original = try Service.scan(bundle.path, policy: policy)
         try expect(Service.replacementRestriction(bundle, owner: 0)?.contains("root") == true, "root-owned preflight")
@@ -424,7 +434,8 @@ struct Smoke {
         try expect(try Service.scan(bundle.path).report.compressed == original.report.compressed, "source app changed")
         try expect(try Service.scan(path, receipt: exported.receipt).remaining == exported.receipt.saving, "export retention")
         try expect(try Data(contentsOf: URL(fileURLWithPath: path + "/Contents/Resources/resource.dat")) == data, "resource")
-        _ = try Service.output(path + "/Contents/MacOS/Fixture", [])
+        try launchFixture(path, bytes: data.count)
+        print("Export: executable read its compressed resource")
         do {
             _ = try Service.apply(bundle.path, scan: original, destination: .export(out))
             throw Problem("overwrote existing copy")
@@ -466,7 +477,7 @@ struct Smoke {
         try Service.verify(installed.path)
         try expect(try Service.output("/usr/bin/xattr", ["-p", "test.preserve", info.path]) == Data("fixture\n".utf8),
                    "extended attribute not preserved")
-        _ = try Service.output(installed.appendingPathComponent("Contents/MacOS/Fixture").path, [])
+        try launchFixture(installed.path, bytes: data.count)
         print("Application exchange: busy rejection, rollback, preservation and launch verified")
         try expect(replacement.receipt.sourceSignature == .valid, "valid original not recorded")
         try checkSourceSignatures(bundle, work)
