@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include "Bundle.hh"
 
 namespace nix::apfsNar {
 Session *&current()
@@ -25,6 +26,7 @@ struct ACPlan {
     std::unordered_map<std::string, Stat> entries;
     Stat root{};
     bool bundle = false;
+    std::unique_ptr<bundle::Pair> verified;
 };
 
 ACPlan *ac_plan() { return new ACPlan; }
@@ -40,7 +42,7 @@ bool ac_busy(const ACPlan *plan, const uint64_t *inodes, int count)
 
 namespace {
 using Clock = std::chrono::steady_clock;
-enum class Mode { inventory, estimate, apply, copy };
+enum class Mode { inventory, estimate, apply, copy, install };
 
 bool ends(const std::string &s, const char *suffix)
 {
@@ -123,7 +125,7 @@ bool quarantineMatches(int a, int b)
     return n == m && (n < 0 ? errno == ENOATTR : !std::memcmp(x, y, n));
 }
 
-int64_t encodeCopy(int dir, const char *name, int src, const Stat &st, Workspace &work, Stat &out)
+int64_t encodeCopy(int dir, const char *name, int src, const Stat &st, Workspace &work, Stat &out, bool installing)
 {
     int stage = work.open();
     Temp tmp(stage, false);
@@ -132,6 +134,12 @@ int64_t encodeCopy(int dir, const char *name, int src, const Stat &st, Workspace
     int fd = tmp.out.fd = ::openat(stage, tmp.name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0 || ::fstat(fd, &out) || !S_ISREG(out.st_mode) || out.st_nlink != 1
         || out.st_ino == st.st_ino || out.st_flags || out.st_uid != geteuid()) return 0;
+    // A replacement clone can acquire a new system origin on creation.
+    // Require that exact origin during encoding, then audit both full trees.
+    constexpr auto key = "com.apple.provenance";
+    char origin[128], after[128];
+    auto length = ::fgetxattr(fd, key, origin, sizeof(origin), 0, 0);
+    if (length < 0 && errno != ENOATTR) return 0;
     check(::ftruncate(fd, 0), "prepare private clone");
     current()->written.clear();
     Writer writer(fd, *current(), st.st_size);
@@ -158,7 +166,9 @@ int64_t encodeCopy(int dir, const char *name, int src, const Stat &st, Workspace
         || out.st_size != st.st_size || out.st_mode != st.st_mode || out.st_gid != st.st_gid
         || out.st_uid != st.st_uid || !sameTime(out.st_mtimespec, st.st_mtimespec)
         || !sameTime(out.st_birthtimespec, st.st_birthtimespec) || !copyLabels(fd)
-        || provenance(src, fd) != Origin::same || !quarantineMatches(src, fd)) return 0;
+        || (!installing && provenance(src, fd) != Origin::same) || !quarantineMatches(src, fd)) return 0;
+    if (::fgetxattr(fd, key, after, sizeof(after), 0, 0) != length
+        || (length < 0 ? errno != ENOATTR : std::memcmp(origin, after, length) != 0)) return 0;
     Stat now{};
     if (::fstatat(dir, name, &now, AT_SYMLINK_NOFOLLOW) || !unchanged(st, now))
         throw std::runtime_error("副本在处理时发生变化");
@@ -216,8 +226,8 @@ struct Walk {
             if (src.fd < 0 || ::fstat(src.fd, &now) || !unchanged(st, now)) { ++r.errors; return; }
             if (!copyLabels(src.fd)) { ++r.locked; return; }
             ++r.tested;
-            if (mode == Mode::copy) {
-                saving = encodeCopy(dir, name, src.fd, st, job.workspace, out);
+            if (mode == Mode::copy || mode == Mode::install) {
+                saving = encodeCopy(dir, name, src.fd, st, job.workspace, out, mode == Mode::install);
                 if (!saving) ++r.skipped;
             } else {
                 Writer writer(-1, *current(), st.st_size);
@@ -257,7 +267,7 @@ struct Walk {
             if (!e) { if (errno) ++r.errors; break; }
             std::string name(e->d_name);
             if (name == "." || name == ".." || name.starts_with(".apfs-compact-")
-                || name.starts_with(".apfs-export-")) continue;
+                || name.starts_with(".apfs-export-") || name.starts_with(".apfs-exchange-")) continue;
             Stat st{};
             if (::fstatat(dir, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) { ++r.errors; continue; }
             if (st.st_dev != r.device || (st.st_flags & SF_DATALESS)) { ++r.skipped; continue; }
@@ -294,7 +304,7 @@ void walk(const char *path, Mode mode, ACPlan *estimate, const ACPlan *plan, int
     if (mode == Mode::apply && (!r.canWrite || r.bundle || plan->bundle
         || st.st_dev != plan->root.st_dev || st.st_ino != plan->root.st_ino))
         throw std::runtime_error("目录身份或权限已变化，请重新试压");
-    if (mode == Mode::copy && (!r.bundle || st.st_dev != plan->root.st_dev || st.st_ino == plan->root.st_ino))
+    if ((mode == Mode::copy || mode == Mode::install) && (!r.bundle || st.st_dev != plan->root.st_dev || st.st_ino == plan->root.st_ino))
         throw std::runtime_error("副本身份异常");
     if (estimate) {
         estimate->entries.clear();
@@ -343,11 +353,12 @@ bool ac_scan(const char *path, ACPlan *plan, int days, bool writable, ACReport *
     });
 }
 
-bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy,
+bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy, bool installing,
               ACReport *r, ACProgress progress, ACMarker marker)
 {
     return run(r, [&] {
         if (!plan || plan->entries.empty()) throw std::runtime_error("请先完成试压");
+        if (installing && !newCopy) throw std::runtime_error("应用替换缺少暂存路径");
         if (newCopy) {
             struct statfs fs{};
             if (::statfs(path, &fs) || ::strcmp(fs.f_fstypename, "apfs") || fs.f_bsize != 4096)
@@ -355,6 +366,15 @@ bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy,
             Stat src{};
             if (!plan->bundle || ::lstat(path, &src) || !unchanged(src, plan->root))
                 throw std::runtime_error("应用已变化，请重新试压");
+            if (installing) {
+                std::string parent(path);
+                parent.resize(parent.rfind('/'));
+                if (src.st_uid != ::geteuid() || (parent != "/Applications" && protectedPath(parent)))
+                    throw std::runtime_error("该位置或属主仅支持导出副本");
+                check(::clonefile(path, newCopy, CLONE_NOFOLLOW_ANY | CLONE_ACL), "创建同卷应用克隆");
+                walk(newCopy, Mode::install, nullptr, plan, 0, true, *r, progress, nullptr, marker);
+                return;
+            }
             // Materialise the private copy so the OS assigns its own origin
             // consistently. Never forge or remove provenance on either tree.
             std::unique_ptr<std::remove_pointer_t<copyfile_state_t>, decltype(&copyfile_state_free)>
@@ -368,5 +388,31 @@ bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy,
         }
         walk(newCopy ? newCopy : path, newCopy ? Mode::copy : Mode::apply, nullptr, plan,
              0, true, *r, progress, nullptr, marker);
+    });
+}
+
+
+bool ac_compare(const char *path, const char *copy, ACPlan *plan, ACReport *r)
+{
+    auto output = *r;
+    ACReport error{};
+    auto ok = run(&error, [&] {
+        plan->verified.reset();
+        auto pair = std::make_unique<bundle::Pair>();
+        pair->compare(path, copy, plan->root, output);
+        plan->verified = std::move(pair);
+    });
+    if (!ok) ::strlcpy(r->failure, error.failure, sizeof(r->failure));
+    return ok;
+}
+
+bool ac_recheck(const char *path, const char *copy, const ACPlan *plan, ACPosition position, ACReport *r)
+{
+    return run(r, [&] {
+        if (!plan->verified) throw std::runtime_error("未完成应用校验");
+        const bool swapped = position == ACExchanged;
+        if (swapped) bundle::compareLabels(copy, path);
+        bundle::Pair::recheck(swapped ? copy : path, plan->verified->original, position != ACBefore);
+        bundle::Pair::recheck(swapped ? path : copy, plan->verified->candidate, position != ACBefore);
     });
 }

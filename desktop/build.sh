@@ -7,7 +7,7 @@ mkdir -p "$out"
 flags=(-std=c++20 -O2 -fblocks -Wall -Wextra -Werror -I native)
 /usr/bin/clang++ "${flags[@]}" -c desktop/Engine.cc -o "$out/Engine.o"
 /usr/bin/clang++ "${flags[@]}" -fobjc-arc -c desktop/Activity.mm -o "$out/Activity.o"
-swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Discovery.swift
+swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Discovery.swift desktop/Replacement.swift
        "$out/Engine.o" "$out/Activity.o" -lc++ -lcompression -lz -lsqlite3 -framework CoreServices)
 if [[ "${1:-}" == test ]]; then
     /usr/bin/swiftc "${swift[@]}" desktop/Tests/Smoke.swift -o "$out/test"

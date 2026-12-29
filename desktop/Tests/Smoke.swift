@@ -39,7 +39,7 @@ struct Smoke {
         do {
             try Service.requireIdle(tree.path)
             throw Problem("open file not detected")
-        } catch let p as Problem where p.message.contains("仍有进程") {}
+        } catch let p as Problem where p.message.contains("仍在使用") {}
         try expect(try Service.usage(tree.path).writable.isEmpty, "read-only open")
         do {
             try Service.requireIdle("/nonmatching-path", scan: scan)
@@ -83,7 +83,7 @@ struct Smoke {
         let original = try Service.scan(bundle.path, policy: policy)
         let out = work.appendingPathComponent("export")
         try fm.createDirectory(at: out, withIntermediateDirectories: false)
-        let exported = try Service.apply(bundle.path, scan: original, parent: out)
+        let exported = try Service.apply(bundle.path, scan: original, destination: .export(out))
         let path = exported.receipt.path
         try Service.verify(path)
         try expect(try Service.scan(bundle.path).report.compressed == original.report.compressed, "source app changed")
@@ -91,14 +91,48 @@ struct Smoke {
         try expect(try Data(contentsOf: URL(fileURLWithPath: path + "/Contents/Resources/resource.dat")) == data, "resource")
         _ = try Service.output(path + "/Contents/MacOS/Fixture", [])
         do {
-            _ = try Service.apply(bundle.path, scan: original, parent: out)
+            _ = try Service.apply(bundle.path, scan: original, destination: .export(out))
             throw Problem("overwrote existing copy")
         } catch let p as Problem where p.message.contains("已有同名应用") {}
+        let installed = work.appendingPathComponent("Install.app")
+        try fm.copyItem(at: bundle, to: installed)
+        let resource = installed.appendingPathComponent("Contents/Resources/resource.dat")
+        let info = installed.appendingPathComponent("Contents/Info.plist")
+        _ = try Service.output("/usr/bin/xattr", ["-w", "test.preserve", "fixture", info.path])
+        _ = try Service.output("/bin/chmod", ["+a", NSUserName() + " allow read", info.path])
+        let previous = try Service.scan(installed.path)
+        let inUse = try FileHandle(forReadingFrom: resource)
+        do {
+            _ = try Service.compressApp(installed.path, cached: nil, recycle: { _ in fatalError() })
+            throw Problem("replaced busy application")
+        } catch let p as Problem where p.message.contains("仍在使用") {}
+        try inUse.close()
+        do {
+            _ = try Service.compressApp(installed.path, cached: previous, recycle: { _ in throw Problem("模拟回收失败") })
+            throw Problem("failed trash did not roll back")
+        } catch let p as Problem where p.message.contains("原应用已恢复") {}
+        try expect(try Service.scan(installed.path).report.rootID == previous.report.rootID, "rollback identity")
+        let trash = work.appendingPathComponent("Recycled.app")
+        let replacement = try Service.compressApp(installed.path, cached: previous, recycle: { old in
+            try fm.moveItem(at: old, to: trash)
+            return trash
+        })
+        try expect(try Service.scan(trash.path).report.rootID == previous.report.rootID, "wrong original")
+        try expect(replacement.receipt.path == installed.path && replacement.receipt.originalInTrash == trash.path,
+                   "replacement receipt")
+        try expect(try Service.scan(installed.path, receipt: replacement.receipt).remaining == replacement.receipt.saving,
+                   "replacement retention")
+        try expect(try Data(contentsOf: resource) == data, "replacement changed content")
+        try Service.verify(installed.path)
+        try expect(try Service.output("/usr/bin/xattr", ["-p", "test.preserve", info.path]) == Data("fixture\n".utf8),
+                   "extended attribute not preserved")
+        _ = try Service.output(installed.appendingPathComponent("Contents/MacOS/Fixture").path, [])
+        print("Application exchange: busy rejection, rollback, preservation and launch verified")
         try different.write(to: bundle.appendingPathComponent("Contents/Resources/resource.dat"))
         let invalid = work.appendingPathComponent("invalid")
         try fm.createDirectory(at: invalid, withIntermediateDirectories: false)
         do {
-            _ = try Service.apply(bundle.path, scan: original, parent: invalid)
+            _ = try Service.apply(bundle.path, scan: original, destination: .export(invalid))
             throw Problem("invalid app signature accepted")
         } catch let p as Problem where p.message.contains("签名校验失败") {}
         try expect(try fm.contentsOfDirectory(atPath: invalid.path).isEmpty, "invalid export left staging")

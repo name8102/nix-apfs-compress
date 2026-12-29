@@ -29,6 +29,10 @@ Never include tokens, full launchd environments, Nix configuration or key files.
 
 ## Recovery
 
+For an interrupted desktop application exchange, do not delete hidden
+`.apfs-exchange-*` directories. They may contain the only original.
+See [desktop recovery](desktop/README.md#interrupted-application-exchanges).
+
 Stop the affected operation. Preserve the failing output and free space
 outside the affected tree. For Store jobs, retry the same command with the
 same version to reconcile the journal. If integrity is uncertain, stop

@@ -34,6 +34,7 @@ final class Browser: ObservableObject {
     @Published var pending: Target?
     private var job: Task<Void, Never>?
     private var token = UUID()
+    private var phase = ""
     private var started = false
     private let defaultsKey = "chosenDirectories"
 
@@ -67,6 +68,11 @@ final class Browser: ObservableObject {
             targets.append(item)
         }
         records = receipts
+        let interrupted = Replacement.interrupted()
+        if !interrupted.isEmpty {
+            message = "发现未完成的应用交换。请先在访达用 ⇧⌘G 核对以下位置，切勿直接清除暂存目录。\n" +
+                interrupted.map { $0.source + "\n" + $0.backup }.joined(separator: "\n")
+        }
         // Don't automatically traverse a restored personal folder or a large Store.
         for item in discovered where item.section == .apps {
             let scan = await Task.detached(priority: .utility) { try? Service.scan(item.path) }.value
@@ -124,6 +130,7 @@ final class Browser: ObservableObject {
                      body: @escaping @MainActor (@escaping ACProgress) async throws -> Void) {
         guard !busy else { return }
         status = title
+        phase = title
         notice = ""
         writing = write
         let current = UUID()
@@ -131,7 +138,7 @@ final class Browser: ObservableObject {
         job = Task {
             let progress: ACProgress = { files, size in
                 DispatchQueue.main.async {
-                    if self.token == current { self.status = "\(title) · \(files.formatted()) 个文件 · \(bytes(size))" }
+                    if self.token == current { self.status = "\(self.phase) · \(files.formatted()) 个文件 · \(bytes(size))" }
                 }
                 return !Task.isCancelled
             }
@@ -215,32 +222,45 @@ final class Browser: ObservableObject {
         }
     }
 
-    func apply(_ item: Target) {
-        guard let scan = item.scan, scan.plan != nil else { return }
+    func apply(_ item: Target, export: Bool = false) {
+        guard !busy else { return }
         var parent: URL?
-        if scan.report.bundle {
+        if export {
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
             panel.canCreateDirectories = true
-            panel.prompt = "在此创建副本"
-            panel.message = "请选择同卷上的目录。保留原件和副本会额外占用空间。"
+            panel.prompt = "导出压缩副本"
+            panel.message = "请选择同卷目录，不会替换原安装。保留两份会额外占用空间。"
             guard panel.runModal() == .OK, let url = panel.url else { return }
             parent = url
         }
         let folder = parent
-        guard !busy else { return }
-        run(item.app ? "创建并校验副本" : "正在压缩", write: true) { [self] progress in
+        run("正在压缩 " + item.name, write: true) { [self] progress in
             if let i = index(item.path) { targets[i].scan?.plan = nil }
+            let update: (String) -> Void = { text in
+                DispatchQueue.main.async {
+                    self.phase = text + " · " + item.name
+                    self.status = self.phase
+                }
+            }
             let (outcome, saveError) = try await Task.detached(priority: .userInitiated) {
-                let result = try Service.apply(item.path, scan: scan, parent: folder, progress: progress)
+                let result: Service.Outcome
+                if item.app {
+                    result = try Service.compressApp(item.path, cached: item.scan, exportTo: folder,
+                                                     progress: progress, phase: update)
+                } else {
+                    guard let scan = item.scan else { throw Problem("请先试压目录。") }
+                    result = try Service.apply(item.path, scan: scan, progress: progress)
+                }
                 do { try result.receipt.save(); return (result, "") }
                 catch { return (result, error.localizedDescription) }
             }.value
             let record = outcome.receipt
             records.insert(record, at: 0)
             let delta = bytes(record.saving)
-            notice = (record.copy ? "副本内减少 " : "文件分配量减少 ") + delta + " · \(record.entries.count) 个文件"
+            notice = item.name + (record.copy ? " · 副本内减少 " : " · 文件分配量减少 ") + delta
+            if item.app && !record.copy { notice += " · 原件已移入废纸篓，仍占空间" }
             if !saveError.isEmpty { message = "文件已处理，但记录未能保存：\(saveError)" }
             if let warning = outcome.warning { message = "仅完成了部分文件，已完成的更改保留。\n" + warning }
             if record.copy {
@@ -250,7 +270,7 @@ final class Browser: ObservableObject {
                 targets[i].usage = nil
                 targets[i].scan = await Task.detached { try? Service.scan(item.path) }.value
             }
-            section = .history
+            if !item.app { section = .history }
         }
     }
 

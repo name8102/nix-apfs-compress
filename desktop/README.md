@@ -19,7 +19,8 @@ The build is ad hoc signed for local use, not notarized for distribution.
 The smoke test constructs a disposable directory and signed application on
 the local 4 KiB APFS volume. It checks writable opens, busy files, hard links,
 changed files, nested bundles, receipt round trips, signature verification,
-launch and refusal to overwrite an existing destination.
+launch, refusal to overwrite an existing export, occupied app rejection,
+original identity after rollback, and preservation of ACLs and extended attributes.
 
 ## What each action means
 
@@ -32,7 +33,7 @@ launch and refusal to overwrite an existing destination.
   for arbitrary folders is files without write bits, idle for at least 30
   days, measured from the latest birth, modification or status change.
   Development targets also allow writable files by default. The age and
-  permission policy does not apply to application exports or analysis-only
+  permission policy does not apply to application compression or analysis-only
   estimates. The threshold is 10% per file. Estimates are not promises:
   the filesystem can allocate more blocks, labels can prevent replacement,
   and snapshots or clones can retain storage.
@@ -42,14 +43,26 @@ launch and refusal to overwrite an existing destination.
   counted as modifications. **检查当前占用** is a single snapshot of the
   current user's open paths, not a trace. Neither proves a file is read-only.
   Cask links and package receipts are provenance hints, not continuous history.
-- **创建压缩副本** makes a full private copy of a signed application on the
-  same APFS volume. Allow room for that copy plus a staged file. The OS
-  assigns origin metadata during copying. Only the private copy is compacted;
-  each replacement is read back, and the application signature is checked
-  before copying and again before exclusive publication. The app does not
-  re-sign, launch, remove or replace an installation. Keeping both uses
-  **more** total space. A valid signature alone does not establish that the
-  program is trusted or will work from another location.
+- **压缩应用…** (or double-click a bundle) asks once. Quit the application
+  and its helpers first. The app checks occupancy, runs a trial automatically
+  if needed, and prepares a sibling APFS clone. It checks signatures and
+  compares every file, symlink, owner, group, mode, ACL and visible attribute
+  before swapping the two directories at the original path. Quarantine and
+  MAC labels must match. macOS can assign a different provenance token to
+  newly created files; the tool never fabricates one or accepts loss of an
+  existing token. It does not re-sign the program. File identities change:
+  some bookmarks or grants may need renewal. Only user-owned, independently
+  installed bundles with a writable parent can be replaced. macOS may ask
+  for App Management access. There is no privileged fallback.
+- After rechecking the published application, the original goes to Trash.
+  **Space is not reclaimed while Trash still holds the original blocks.**
+  Launch and check the compressed app before discarding its old version.
+  To restore, quit the app, move the compressed bundle aside, and drag the
+  original out of Trash to the installation path. Do not rely on Finder's
+  Put Back: the immediate source of the trash move was a staging directory.
+- **… → 导出压缩副本…** keeps the original in place and asks for a same-volume
+  destination. Allow room for a full copy. It never overwrites an existing
+  export. Keeping both copies uses more total space.
 - **压缩** replaces eligible ordinary files **in place**, one verified file at
   a time. Stop writers first. Don't use live databases, sync roots or
   irreplaceable data. Busy checks are advisory. A failed or interrupted job
@@ -63,3 +76,14 @@ launch and refusal to overwrite an existing destination.
   the root path and per-file identifiers and measurements, not file contents.
   Removing a record does not change compressed files. The in-memory allowlist
   never comes from these records.
+
+## Interrupted application exchanges
+
+The directory exchange is atomic, but the signature recheck and Trash move
+are separate operations. If a post-swap check or Trash fails, the app attempts
+to swap back only while both identities match. If identities are uncertain,
+preserve both paths. A sibling `.apfs-exchange-*` can hold the **only original**.
+On restart the app reports unresolved pairs with a surviving backup. Use
+Finder's Go to Folder to inspect them before any manual cleanup. Entries in
+`~/Library/Application Support/APFS Compact/Exchanges/` identify both paths
+and inodes; they are advisory and never trigger automatic deletion or replay.

@@ -169,6 +169,10 @@ struct WorkspaceView: View {
             }
             .contextMenu(forSelectionType: String.self) { ids in
                 if let id = ids.first, let item = objects.first(where: { $0.id == id }) {
+                    if item.app {
+                        Button("压缩应用…") { model.pending = item }.disabled(model.busy)
+                        Button("导出压缩副本…") { model.apply(item, export: true) }.disabled(model.busy)
+                    }
                     Button("只读试压") { model.scan(item, estimate: true) }.disabled(model.busy)
                     Button("在访达中显示") { reveal(id) }
                     if item.section == .folders {
@@ -176,7 +180,10 @@ struct WorkspaceView: View {
                     }
                 }
             } primaryAction: { ids in
-                if !model.busy, let item = objects.first(where: { ids.contains($0.id) }) { model.scan(item, estimate: true) }
+                if !model.busy, let item = objects.first(where: { ids.contains($0.id) }) {
+                    if item.app { model.pending = item }
+                    else { model.scan(item, estimate: true) }
+                }
             }
             .overlay {
                 if objects.isEmpty && !model.cataloguing {
@@ -225,12 +232,18 @@ struct WorkspaceView: View {
                         Text(entry.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                         Text("\(entry.date.formatted()) · \(entry.entries.count) 个文件").font(.caption).foregroundStyle(.secondary)
                         Text((entry.copy ? "副本内减少 " : "分配量减少 ") + bytes(entry.saving)).fontWeight(.medium)
+                        if !entry.copy && entry.path.lowercased().hasSuffix(".app") {
+                            Text("原件已移入废纸篓，清理前仍占空间。").font(.caption).foregroundStyle(.secondary)
+                        }
                         if entry.skipped > 0 {
                             Text("另有 \(entry.skipped) 个候选未替换").font(.callout).foregroundStyle(.secondary)
                         }
                         if let text = model.retained[entry.id] { Text(text).foregroundStyle(.teal) }
                     }
                     Spacer()
+                    if let original = entry.originalInTrash {
+                        Button("查看原件") { reveal(original) }.help("在废纸篓中定位原应用（如仍存在）")
+                    }
                     Button("显示") { reveal(entry.path) }
                     Button("复查留存") { model.check(entry) }.disabled(model.busy)
                 }.padding(.vertical, 10)
@@ -243,19 +256,19 @@ struct WorkspaceView: View {
 
     func confirm(_ item: Target) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label(item.app ? "创建压缩副本" : "压缩所选目录中的文件", systemImage: item.app ? "doc.on.doc" : "exclamationmark.triangle")
+            Label(item.app ? "压缩 " + item.name : "压缩所选目录中的文件", systemImage: item.app ? "arrow.down.to.line" : "exclamationmark.triangle")
                 .font(.title2.bold())
             Text(item.path).textSelection(.enabled).fontWeight(.medium)
-            if let scan = item.scan {
+            if let scan = item.scan, scan.plan != nil {
                 Text("试压清单：\(scan.report.candidates) 个文件，预计可省 \(bytes(scan.report.saving))。")
             }
             Text(item.app ?
-                "仅创建同卷副本，不改动原安装。请预留完整副本的空间。应用签名须在复制前和压缩后均通过校验。保留两份不会释放磁盘空间。" :
+                "请先退出应用和更新器。将自动试压并校验签名、内容和权限，压缩版放回原路径，原件移入废纸篓。确认新版本可用后再清理原件以释放空间。\n\n不重新签名。macOS 可能重新标记来源，个别授权或文件书签可能需要更新。" :
                 "请先关闭使用此目录的程序，确认内容可再生成或已备份。不要处理数据库、同步目录或不可替代的资料。\n\n文件将逐个校验并替换，文件身份和目录时间会变化。操作不是整树事务，没有一键撤销；占用检查不能阻止并发写入。")
             HStack {
                 Spacer()
                 Button("取消", role: .cancel) { model.pending = nil }.keyboardShortcut(.cancelAction)
-                Button(item.app ? "选择保存位置…" : "确认压缩") {
+                Button(item.app ? "压缩并替换" : "确认压缩") {
                     model.pending = nil
                     DispatchQueue.main.async { model.apply(item) }
                 }.buttonStyle(.borderedProminent)
@@ -309,7 +322,7 @@ struct Inspector: View {
         let r = scan.report
         let tested = scan.plan != nil
         return VStack(alignment: .leading, spacing: 9) {
-            Text(tested ? (item.app ? "副本预计减少" : r.canWrite ? "预计可省" : "理论可省 · 仅分析") : "文件分配量").foregroundStyle(.secondary)
+            Text(tested ? (item.app ? "应用预计减少" : r.canWrite ? "预计可省" : "理论可省 · 仅分析") : "文件分配量").foregroundStyle(.secondary)
             Text(bytes(tested ? r.saving : r.allocated)).font(.system(size: 30, weight: .semibold, design: .rounded))
                 .monospacedDigit().foregroundStyle(tested ? Color.teal : Color.primary)
             if tested {
@@ -353,13 +366,21 @@ struct Inspector: View {
     var actions: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
+                if item.app {
+                    Button("压缩应用…") { model.pending = item }.buttonStyle(.borderedProminent)
+                }
                 Button(item.scan?.plan == nil ? "只读试压" : "重新试压") { model.scan(item, estimate: true) }
                     .help("实际编码，不写回文件（⌘R）")
-                if let scan = item.scan, scan.plan != nil, scan.report.saving > 0, scan.report.canWrite || scan.report.bundle {
-                    Button(item.app ? "创建压缩副本…" : "压缩…") { model.pending = item }.buttonStyle(.borderedProminent)
+                if item.app {
+                    Menu {
+                        Button("导出压缩副本…") { model.apply(item, export: true) }
+                    } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).fixedSize().help("更多操作")
+                } else if let scan = item.scan, scan.plan != nil, scan.report.saving > 0, scan.report.canWrite {
+                    Button("压缩…") { model.pending = item }.buttonStyle(.borderedProminent)
                 }
             }.disabled(model.busy)
-            Text(item.app ? "单文件至少节省 10%。只导出签名副本，不改动原安装。" :
+            Text(item.app ? "自动试压，校验通过后原路径替换。原件移入废纸篓。" :
                     "单文件至少节省 10%。快照和共享块会影响实际释放量。")
                 .foregroundStyle(.secondary).font(.caption)
             if item.scan?.plan != nil && item.snapshots == nil {
@@ -399,6 +420,7 @@ struct Inspector: View {
             if let usage = item.usage {
                 Text("上次检查：占用 \(usage.open.count) 条路径，其中 \(usage.writable.count) 条可写打开。")
                     .foregroundStyle(usage.writable.isEmpty ? Color.secondary : Color.orange)
+                if !usage.owners.isEmpty { Text(usage.owners).fontWeight(.medium) }
                 if let name = usage.example { Text(name).textSelection(.enabled).font(.caption) }
                 Text("仅为当前用户的瞬时快照，短暂打开可能漏检。").font(.caption).foregroundStyle(.secondary)
             }

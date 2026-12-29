@@ -46,6 +46,7 @@ struct Receipt: Codable, Identifiable {
     let copy: Bool
     var device: Int32 = 0
     var root: UInt64 = 0
+    var originalInTrash: String?
     var skipped: Int64 = 0
     var entries = [Mark: Int64]()
     var saving: Int64 { entries.values.reduce(0, +) }
@@ -118,15 +119,18 @@ enum Service {
 
     struct Usage {
         var open = Set<String>()
+        var processes = Set<String>()
+        var owners: String { processes.sorted().prefix(4).joined(separator: "、") }
         var writable = Set<String>()
         var example: String? { writable.sorted().first ?? open.sorted().first }
     }
 
     // A snapshot cannot prevent a subsequent open; the user must stop writers.
     static func usage(_ path: String, scan: Scan? = nil) throws -> Usage {
-        let data = try output("/usr/sbin/lsof", ["-nP", "-F0fanDi", "-u", String(geteuid())])
+        let data = try output("/usr/sbin/lsof", ["-nP", "-F0pcfanDi", "-u", String(geteuid())])
         var result = Usage()
         var checked = false, write = false
+        var process = ""
         var device: UInt32?
         var inodes: [UInt64] = []
         for field in data.split(separator: 0) {
@@ -134,6 +138,8 @@ enum Service {
             guard let tag = value.first else { continue }
             let text = value.dropFirst()
             switch tag {
+            case 99: // c: process name
+                process = String(decoding: text, as: UTF8.self)
             case 102: // f: new descriptor
                 write = false
                 device = nil
@@ -149,6 +155,7 @@ enum Service {
                 let name = String(decoding: text, as: UTF8.self)
                 if name == path || name.hasPrefix(path + "/") {
                     result.open.insert(name)
+                    if !process.isEmpty { result.processes.insert(process) }
                     if write { result.writable.insert(name) }
                 }
             default: break
@@ -157,21 +164,23 @@ enum Service {
         guard checked, !String(decoding: data, as: UTF8.self).contains("lsof: WARNING:") else {
             throw Problem("未能核对当前用户打开的文件，已停止检查。")
         }
-        if let plan = scan?.plan, ac_busy(plan.ptr, inodes, Int32(inodes.count)) {
-            throw Problem("仍有进程打开了试压清单中的文件。请退出相关程序后重试。")
+        if result.open.isEmpty, let plan = scan?.plan, ac_busy(plan.ptr, inodes, Int32(inodes.count)) {
+            throw Problem("仍有进程打开了试压清单中的文件。请退出应用及相关后台进程后重试。")
         }
         return result
     }
 
     static func requireIdle(_ path: String, scan: Scan? = nil) throws {
-        if let name = try usage(path, scan: scan).example {
-            throw Problem("仍有进程在使用目录中的文件。请退出相关程序后重新试压。\n" + name)
+        let snapshot = try usage(path, scan: scan)
+        if let name = snapshot.example {
+            let owners = snapshot.owners.isEmpty ? "相关进程" : snapshot.owners
+            throw Problem("\(owners) 仍在使用文件。请退出相关程序后重试。\n" + name)
         }
     }
 
     static func verify(_ path: String) throws {
         do { _ = try output("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", path]) }
-        catch { throw Problem("签名校验失败，未交付副本。\n" + error.localizedDescription) }
+        catch { throw Problem("签名校验失败。\n" + error.localizedDescription) }
     }
 
     struct Outcome {
@@ -180,18 +189,73 @@ enum Service {
         let warning: String?
     }
 
-    static func apply(_ source: String, scan: Scan, parent: URL? = nil,
-                      progress: @escaping ACProgress = { _, _ in true }) throws -> Outcome {
+    enum Destination {
+        case files
+        case export(URL)
+        case replaceApp
+    }
+
+    static func compressApp(_ source: String, cached: Scan?, exportTo: URL? = nil,
+                            progress: @escaping ACProgress = { _, _ in true },
+                            phase: @escaping (String) -> Void = { _ in },
+                            recycle: (URL) throws -> URL? = Replacement.trash) throws -> Outcome {
+        let url = URL(fileURLWithPath: source)
+        guard url.pathExtension.lowercased() == "app", try canonical(url).path == source else {
+            throw Problem("需要选择应用本身，不支持符号链接。")
+        }
+        var original = stat()
+        guard lstat(source, &original) == 0, original.st_mode & S_IFMT == S_IFDIR else {
+            throw Problem("找不到所选应用。")
+        }
+        if let cached, original.st_dev != cached.report.device || original.st_ino != cached.report.rootID {
+            throw Problem("所选应用已更换，请刷新列表。")
+        }
+        if exportTo == nil {
+            phase("检查应用占用")
+            let parent = url.deletingLastPathComponent()
+            guard original.st_uid == geteuid(), FileManager.default.isWritableFile(atPath: parent.path),
+                  !parent.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
+                  source != Bundle.main.bundlePath else {
+                throw Problem("仅可替换本人所有、上层目录可写的独立应用。可改用「导出副本」。")
+            }
+            try requireIdle(source)
+        }
+        let prepared: Scan
+        if let cached, cached.plan != nil { prepared = cached }
+        else {
+            phase("只读试压")
+            prepared = try scan(source, policy: Policy(), progress: progress)
+        }
+        guard prepared.report.rootID == original.st_ino, prepared.report.device == original.st_dev,
+              prepared.report.bundle, prepared.report.errors == 0 else { throw Problem("应用已变化或有文件无法读取。") }
+        guard prepared.report.saving > 0 else { throw Problem("没有可再节省至少 10% 的候选文件。未改动原应用。") }
+        return try apply(source, scan: prepared, destination: exportTo.map(Destination.export) ?? .replaceApp,
+                         progress: progress, phase: phase, recycle: recycle)
+    }
+
+    static func apply(_ source: String, scan: Scan, destination action: Destination = .files,
+                      progress: @escaping ACProgress = { _, _ in true },
+                      phase: @escaping (String) -> Void = { _ in },
+                      recycle: (URL) throws -> URL? = Replacement.trash) throws -> Outcome {
+        let parent: URL?
+        let installing: Bool
+        switch action {
+        case .files: parent = nil; installing = false
+        case .export(let dir): parent = dir; installing = false
+        case .replaceApp: parent = URL(fileURLWithPath: source).deletingLastPathComponent(); installing = true
+        }
         guard let plan = scan.plan, scan.report.saving > 0, scan.report.bundle == (parent != nil)
             else { throw Problem("请先试压当前选择。") }
         let fm = FileManager.default
+        var canDiscard = true
         var stage: URL?
         var created = stat()
         defer {
             var current = stat()
             if let stage, lstat(stage.path, &current) == 0,
                current.st_dev == created.st_dev, current.st_ino == created.st_ino {
-                try? fm.removeItem(at: stage)
+                if canDiscard { try? fm.removeItem(at: stage) }
+                else { _ = rmdir(stage.path) }
             }
         }
         var copy: String?
@@ -205,9 +269,12 @@ enum Service {
                   dir.path != source, !dir.path.hasPrefix(source + "/"),
                   !dir.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") })
             else { throw Problem("请选择同一 APFS 卷上的独立目录，不能放在应用包内。") }
-            guard !fm.fileExists(atPath: target.path) else { throw Problem("目标下已有同名应用。请另选文件夹，不会覆盖原件。") }
+            guard installing || !fm.fileExists(atPath: target.path) else { throw Problem("目标下已有同名应用。请另选文件夹，不会覆盖原件。") }
+            phase("验证原应用签名")
             try verify(source)
-            let work = dir.appendingPathComponent(".apfs-export-" + UUID().uuidString, isDirectory: true)
+            phase("制作压缩副本")
+            let prefix = installing ? ".apfs-exchange-" : ".apfs-export-"
+            let work = dir.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
             try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             guard lstat(work.path, &created) == 0, created.st_uid == geteuid(),
                   created.st_mode & S_IFMT == S_IFDIR, created.st_mode & 0o777 == 0o700
@@ -219,9 +286,9 @@ enum Service {
             guard scan.report.canWrite else { throw Problem("该目录仅限分析。") }
             try requireIdle(source, scan: scan)
         }
-        var receipt = Receipt(path: destination, copy: copy != nil)
+        var receipt = Receipt(path: destination, copy: copy != nil && !installing)
         var r = ACReport()
-        let ok = ac_apply(source, plan.ptr, copy, &r, progress) { ino, size, sec, ns, blocks, saving in
+        let ok = ac_apply(source, plan.ptr, copy, installing, &r, progress) { ino, size, sec, ns, blocks, saving in
             receipt.entries[Mark(inode: ino, size: size, seconds: sec, nanos: ns, blocks: blocks)] = saving
         }
         if !ok && (copy != nil || receipt.entries.isEmpty) { throw Problem(r.errorText) }
@@ -229,8 +296,20 @@ enum Service {
             throw Problem("未替换文件。文件可能已变化、被占用、标签不兼容或实际节省不足 10%。")
         }
         if let copy {
+            phase("校验副本签名")
             try verify(copy)
-            guard renamex_np(copy, destination, UInt32(RENAME_EXCL)) == 0 else {
+            if installing {
+                phase("比对全部文件、权限和安全标签")
+                guard r.errors == 0, ac_compare(source, copy, plan.ptr, &r) else {
+                    throw Problem(r.errorText.isEmpty ? "副本有文件无法读取，原应用未动。" : r.errorText)
+                }
+                try verify(source)
+                try requireIdle(source, scan: scan)
+                phase("原路径替换并复核")
+                let exchange = Replacement(source: source, backup: copy, originalID: scan.report.rootID,
+                                           compressedID: r.rootID, device: r.device)
+                receipt.originalInTrash = try exchange.exchange(plan: plan, canDiscard: &canDiscard, recycle: recycle)
+            } else if renamex_np(copy, destination, UInt32(RENAME_EXCL)) != 0 {
                 throw Problem("无法交付副本：\(String(cString: strerror(errno)))。未覆盖任何已有目标。")
             }
         }

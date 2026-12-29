@@ -31,8 +31,13 @@ bool ac_busy(const ACPlan *plan, const uint64_t *inodes, int count);
 // allowlist; a write can never add entries. Bundle exports require a NEW path.
 bool ac_scan(const char *path, ACPlan *plan, int days, bool writable, ACReport *report,
              ACProgress progress, ACGroup group, ACMarker marker);
-bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy, ACReport *report,
+bool ac_apply(const char *path, const ACPlan *plan, const char *newCopy, bool installing, ACReport *report,
               ACProgress progress, ACMarker marker);
+
+// Compare a staged app and recheck both inode trees on each side of a swap.
+bool ac_compare(const char *path, const char *copy, ACPlan *plan, ACReport *r);
+typedef enum { ACBefore, ACExchanged, ACRestored } ACPosition;
+bool ac_recheck(const char *path, const char *copy, const ACPlan *plan, ACPosition position, ACReport *r);
 
 typedef struct {
     int days;
