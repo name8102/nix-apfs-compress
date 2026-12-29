@@ -178,29 +178,22 @@ struct NoSavings {};
 
 std::vector<Marker> compress(const std::string &copy, int root)
 {
-    auto tree = bundle::snapshot(copy);
-    cold::Session session;
-    cold::Workspace work(root);
-    std::vector<Marker> result;
-    size_t count = 0;
-    for (auto &[suffix, entry] : tree) {
+    std::vector<appcopy::File> files;
+    for (auto &[suffix, entry] : bundle::snapshot(copy)) {
         auto &st = entry.st;
         if (!S_ISREG(st.st_mode) || st.st_flags || (st.st_mode & 07000)
             || !cold::Writer::accepts(st.st_size) || st.st_blocks * 512 < st.st_size) continue;
-        auto slash = suffix.rfind('/');
-        auto dir = suffix.substr(1, slash - 1);
-        Fd parent(::openat(root, dir.c_str(), directory));
-        check(parent.fd, "打开私有副本目录");
-        auto name = suffix.c_str() + slash + 1;
-        Fd file(::openat(parent.fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-        check(file.fd, "打开私有副本文件");
-        require(appcopy::unchanged(identity(file.fd), st), "暂存文件发生变化", copy + suffix);
-        if (!appcopy::copyLabels(file.fd)) continue;
-        Stat out{};
-        auto saved = appcopy::encodeCopy(parent.fd, name, file.fd, st, work, out, true);
-        if (saved > 0) result.push_back({out, saved});
-        if (!(++count % 500)) emit("P 正在制作压缩副本 · 已处理 " + std::to_string(count) + " 个文件");
+        files.push_back({suffix.substr(1), st});
     }
+    size_t next = 500;
+    appcopy::compress(root, files, true, [&](size_t count, int64_t) {
+        if (count < next) return;
+        emit("P 正在制作压缩副本 · 已处理 " + std::to_string(count) + " 个文件");
+        next = count + 500;
+    });
+    std::vector<Marker> result;
+    for (auto &file : files)
+        if (file.saving) result.push_back({file.st, file.saving});
     if (result.empty()) throw NoSavings{};
     return result;
 }
@@ -248,12 +241,11 @@ void replace(const std::string &apps, const std::string &name, const std::string
             "废纸篓的属主、权限或卷不符合要求", trash);
 
     emit("P 检查签名、权限和占用");
-    {
-        auto tree = bundle::snapshot(source);
-        validate(source, tree, a.st_gid);
-        verify(source);
-        idle(source, tree);
-    }
+    // Bind validation, comparison and both exchange guards to one snapshot.
+    bundle::Pair pair(source);
+    validate(source, pair.original, a.st_gid);
+    verify(source);
+    idle(source, pair.original);
     require(matches(applications.fd, name.c_str(), a) && matches(root.fd, "Contents", original),
             "应用已更换", source);
     Stage work;
@@ -272,11 +264,8 @@ void replace(const std::string &apps, const std::string &name, const std::string
     ACReport report{};
     report.device = device;
     report.rootID = b.st_ino;
-    bundle::Pair pair;
     pair.preserveRoot = true;
     pair.compare(source, copy, a, report);
-    validate(source, pair.original, a.st_gid);
-    verify(source);
     auto aligned = [&](bool swapped) {
         return matches(applications.fd, name.c_str(), a) && matches(stage.fd, name.c_str(), b)
             && matches(root.fd, "Contents", swapped ? compressed : original)

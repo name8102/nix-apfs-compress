@@ -114,6 +114,10 @@ enum Service {
     }
 
     static func output(_ tool: String, _ arguments: [String]) throws -> Data {
+        try launch(tool, arguments)()
+    }
+
+    private static func launch(_ tool: String, _ arguments: [String]) throws -> () throws -> Data {
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
@@ -122,12 +126,14 @@ enum Service {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw Problem(String(decoding: data.prefix(500), as: UTF8.self))
+        return {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw Problem(String(decoding: data.prefix(500), as: UTF8.self))
+            }
+            return data
         }
-        return data
     }
 
     struct Usage {
@@ -212,14 +218,23 @@ enum Service {
         }
     }
 
-    static func verify(_ path: String) throws {
-        do { _ = try output("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", path]) }
-        catch { throw Problem("签名校验失败。\n" + error.localizedDescription) }
+    private static func checkSignature(_ path: String) throws -> () throws -> Void {
+        let wait = try launch("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", path])
+        return {
+            do { _ = try wait() }
+            catch { throw Problem("签名校验失败。\n" + error.localizedDescription) }
+        }
     }
 
-    static func verifyDeveloperID(_ path: String) throws {
+    static func verify(_ path: String) throws {
+        try checkSignature(path)()
+    }
+
+    // Reject unsupported signers before prompting. The privileged worker
+    // independently checks the full bundle before touching any of its files.
+    static func preflightDeveloperID(_ path: String) throws {
         do {
-            _ = try output("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures",
+            _ = try output("/usr/bin/codesign", ["--verify", "--ignore-resources", "--all-architectures",
                 "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", path])
         } catch { throw Problem("需有效的 Developer ID 签名。可改用「导出压缩副本」。") }
     }
@@ -267,9 +282,7 @@ enum Service {
             throw Problem("所选应用已更换，请刷新列表。")
         }
         if exportTo == nil {
-            phase("检查应用占用")
             if let reason = replacementRestriction(url, owner: original.st_uid) { throw Problem(reason) }
-            try requireIdle(source)
         }
         let prepared: Scan
         if let cached, cached.plan != nil { prepared = cached }
@@ -280,8 +293,10 @@ enum Service {
         guard prepared.report.rootID == original.st_ino, prepared.report.device == original.st_dev,
               prepared.report.bundle, prepared.report.errors == 0 else { throw Problem("应用已变化或有文件无法读取。") }
         guard prepared.report.candidates > 0 else { throw NoSavings() }
-        if exportTo == nil && original.st_uid == 0 {
-            return try Admin.compress(url, scan: prepared, phase: phase)
+        if exportTo == nil {
+            phase("检查应用占用")
+            try requireIdle(source, scan: prepared)
+            if original.st_uid == 0 { return try Admin.compress(url, scan: prepared, phase: phase) }
         }
         return try apply(source, scan: prepared, destination: exportTo.map(Destination.export) ?? .replaceApp,
                          progress: progress, phase: phase, recycle: recycle)
@@ -344,8 +359,6 @@ enum Service {
                   !dir.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") })
             else { throw Problem("请选择同卷、应用包外的目录。") }
             guard installing || !fm.fileExists(atPath: target.path) else { throw Problem("已有同名应用，请另选目录。") }
-            phase("验证原应用签名")
-            try verify(source)
             phase("制作压缩副本")
             let prefix = installing ? ".apfs-exchange-" : ".apfs-export-"
             let work = dir.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
@@ -362,9 +375,13 @@ enum Service {
         }
         var receipt = Receipt(path: destination, copy: copy != nil && !installing)
         var r = ACReport()
+        // Only a disposable private tree is written until both checks pass.
+        // Wait before considering either export or exchange (also on failure).
+        let signature = try copy.map { _ in try checkSignature(source) }
         let ok = ac_apply(source, plan.ptr, copy, installing, &r, progress) { ino, size, sec, ns, blocks, saving in
             receipt.entries[Mark(inode: ino, size: size, seconds: sec, nanos: ns, blocks: blocks)] = saving
         }
+        try signature?()
         if !ok && (copy != nil || receipt.entries.isEmpty) { throw Problem(r.errorText) }
         guard !receipt.entries.isEmpty else {
             throw NoSavings()
@@ -378,7 +395,8 @@ enum Service {
                 guard r.errors == 0, ac_compare(source, copy, plan.ptr, preserve, &r) else {
                     throw Problem(r.errorText.isEmpty ? "副本有文件无法读取，原应用未动。" : r.errorText)
                 }
-                try verify(source)
+                // Both signatures passed and every byte was compared. The
+                // exchange rechecks both snapshots and the published signature.
                 try requireIdle(source, scan: scan)
                 phase("原路径替换并复核")
                 let exchange = Replacement(source: source, backup: copy, originalID: scan.report.rootID, report: r)

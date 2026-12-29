@@ -78,8 +78,7 @@ enum Admin {
         guard lstat(path + "/Contents", &original) == 0, original.st_dev == r.device else {
             throw Problem("无法确认原应用身份。")
         }
-        try Service.verifyDeveloperID(path)
-        try Service.requireIdle(path, scan: scan)
+        try Service.preflightDeveloperID(path)
         var output = Output(receipt: Receipt(path: path, copy: false, device: r.device, root: r.rootID))
         let log = Replacement.folder.appendingPathComponent(output.receipt.id.uuidString + ".plist")
         try FileManager.default.createDirectory(at: Replacement.folder, withIntermediateDirectories: true,

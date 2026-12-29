@@ -3,6 +3,7 @@
 // the private candidate, not merely against its own code signature.
 #include <fts.h>
 #include <string>
+#include "Workers.hh"
 
 namespace bundle {
 using Stat = struct stat;
@@ -160,9 +161,10 @@ struct Pair {
     Tree original, candidate;
     bool preserveRoot = false;
 
+    explicit Pair(const std::string &path) : original(snapshot(path)) {}
+
     void compare(const std::string &path, const std::string &copy, const Stat &root, const ACReport &r)
     {
-        original = snapshot(path);
         candidate = snapshot(copy);
         require(cold::same(original.at("").st, root) && original.size() == candidate.size()
                 && candidate.at("").st.st_ino == r.rootID && candidate.at("").st.st_dev == r.device
@@ -170,14 +172,9 @@ struct Pair {
         if (preserveRoot)
             require(original.contains("/Contents") && S_ISDIR(original.at("/Contents").st.st_mode),
                     "无法保留应用根目录的访问标签，仅支持导出", path);
-        for (auto &[suffix, left] : original) {
+        auto compareEntry = [&](const std::string &suffix, Entry &left, Entry &right) {
             auto &src = left.st;
             auto a = path + suffix, b = copy + suffix;
-            require(candidate.contains(suffix), "副本缺少文件", a);
-            if (preserveRoot)
-                require(suffix.empty() || suffix == "/Contents" || suffix.starts_with("/Contents/"),
-                        "带访问标签的应用在 Contents 外还有文件，仅支持导出", a);
-            auto &right = candidate.at(suffix);
             auto &dst = right.st;
             require(src.st_mode == dst.st_mode && src.st_uid == dst.st_uid && src.st_ino != dst.st_ino
                     && (src.st_flags == dst.st_flags || (S_ISREG(src.st_mode)
@@ -193,7 +190,30 @@ struct Pair {
             }
             std::tie(left.labels, right.labels) = compareLabels(a, b, dst);
             if (!S_ISDIR(src.st_mode)) left.data = right.data = dataDigest(a, src, b, &dst);
+        };
+        // Restore parent permissions first. The two sorted trees then give
+        // each worker exclusive access to a matched pair of leaf entries.
+        struct Leaf { const std::string &suffix; Entry &left, &right; };
+        std::vector<Leaf> files;
+        auto it = candidate.begin();
+        for (auto &[suffix, left] : original) {
+            require(it->first == suffix, "副本文件清单不一致", path + suffix);
+            if (preserveRoot)
+                require(suffix.empty() || suffix == "/Contents" || suffix.starts_with("/Contents/"),
+                        "带访问标签的应用在 Contents 外还有文件，仅支持导出", path + suffix);
+            auto &right = (it++)->second;
+            if (S_ISDIR(left.st.st_mode)) compareEntry(suffix, left, right);
+            else files.push_back({suffix, left, right});
         }
+        std::atomic<size_t> next{0};
+        appcopy::workers(std::min<size_t>(6, files.size()), [&](size_t, auto &stop) {
+            while (!stop) {
+                auto i = next.fetch_add(1);
+                if (i >= files.size()) break;
+                auto &file = files[i];
+                compareEntry(file.suffix, file.left, file.right);
+            }
+        });
     }
 
     void recheck(const std::string &path, const Tree &expected, const Tree &wrapper, bool afterExchange) const

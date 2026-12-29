@@ -118,6 +118,8 @@ struct Walk {
     std::unordered_set<ino_t> hardlinks;
     std::map<std::string, std::pair<int64_t, int64_t>> groups;
 
+    std::vector<appcopy::File> files;
+
     void file(int dir, const char *name, const Stat &st, const std::string &relative, bool allowed)
     {
         if (st.st_nlink > 1 && !hardlinks.insert(st.st_ino).second) return;
@@ -156,22 +158,18 @@ struct Walk {
             ++r.skipped;
             return;
         }
-        int64_t saving = 0;
-        Stat out{};
         if (r.bundle) {
-            Fd src(::openat(dir, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
-            Stat now{};
-            if (src.fd < 0 || ::fstat(src.fd, &now) || !unchanged(st, now)) { ++r.errors; return; }
-            if (!copyLabels(src.fd)) return;
-            saving = encodeCopy(dir, name, src.fd, st, job.workspace, out, mode == Mode::install);
-        } else {
-            if (!allowed || st.st_uid != ::geteuid()) return;
-            auto old = job.saved;
-            job.process(dir, name, st, true, Tree::generic);
-            saving = job.saved - old;
-            if (saving) check(::fstatat(dir, name, &out, AT_SYMLINK_NOFOLLOW), "check replaced file");
+            files.push_back({relative, st});
+            return;
         }
-        if (saving > 0) mark(marker, out, saving);
+        if (!allowed || st.st_uid != ::geteuid()) return;
+        auto old = job.saved;
+        job.process(dir, name, st, true, Tree::generic);
+        if (job.saved > old) {
+            Stat out{};
+            check(::fstatat(dir, name, &out, AT_SYMLINK_NOFOLLOW), "check replaced file");
+            mark(marker, out, job.saved - old);
+        }
     }
 
     void visit(int dir, const std::string &prefix, bool allowed)
@@ -179,7 +177,7 @@ struct Walk {
         std::unique_ptr<DIR, decltype(&closedir)> entries(::fdopendir(::dup(dir)), closedir);
         if (!entries) { ++r.errors; return; }
         while (true) {
-            if (Clock::now() >= next) {
+            if (mode != Mode::copy && mode != Mode::install && Clock::now() >= next) {
                 if (!progress(r.files, r.allocated)) throw std::runtime_error("已停止");
                 next = Clock::now() + std::chrono::milliseconds(180);
             }
@@ -240,8 +238,17 @@ void walk(const char *path, Mode mode, ACPlan *prepare, const ACPlan *plan, int 
     struct statfs fs{};
     check(::fstatfs(root.fd, &fs), "statfs");
     Walk worker{mode, r, progress, marker, job, plan, prepare,
-                time(nullptr), days ? time(nullptr) - days * 86400 : INT64_MAX, writable, std::max<int64_t>(1, fs.f_bsize), {}, {}, {}};
+                time(nullptr), days ? time(nullptr) - days * 86400 : INT64_MAX, writable, std::max<int64_t>(1, fs.f_bsize), {}, {}, {}, {}};
     worker.visit(root.fd, "", r.canWrite);
+    if (mode == Mode::copy || mode == Mode::install) {
+        appcopy::compress(root.fd, worker.files, mode == Mode::install, [&](size_t done, int64_t bytes) {
+            if (Clock::now() < worker.next && done < worker.files.size()) return;
+            if (!progress(done, bytes)) throw std::runtime_error("已停止");
+            worker.next = Clock::now() + std::chrono::milliseconds(180);
+        });
+        for (auto &file : worker.files)
+            if (file.saving) mark(marker, file.st, file.saving);
+    }
     r.shared += job.shared;
     r.skipped += job.busy;
     if (group) for (auto &[name, values] : worker.groups)
@@ -319,7 +326,7 @@ bool ac_compare(const char *path, const char *copy, ACPlan *plan, bool preserveR
     ACReport error{};
     auto ok = run(&error, [&] {
         plan->verified.reset();
-        auto pair = std::make_unique<bundle::Pair>();
+        auto pair = std::make_unique<bundle::Pair>(path);
         pair->preserveRoot = preserveRoot;
         pair->compare(path, copy, plan->root, output);
         r->originalContents = preserveRoot ? pair->original.at("/Contents").st.st_ino : 0;

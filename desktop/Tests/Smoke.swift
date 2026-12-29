@@ -29,6 +29,48 @@ struct Smoke {
         try expect(!passive(), "one writable mapping among multiple mappings")
     }
 
+    static func checkParallelCopy(_ source: URL, _ work: URL, _ scan: Scan) throws {
+        let fm = FileManager.default
+        let out = work.appendingPathComponent("cancelled")
+        try fm.createDirectory(at: out, withIntermediateDirectories: false)
+        let caller = pthread_self()
+        var previous: Int64 = -1
+        do {
+            _ = try Service.apply(source.path, scan: scan, destination: .export(out), progress: { count, _ in
+                precondition(pthread_equal(caller, pthread_self()) != 0 && count >= previous)
+                previous = count
+                return count == 0
+            })
+            throw Problem("cancelled app copy published")
+        } catch let p as Problem where p.message == "已停止" {}
+        try expect(previous > 0 && (try fm.contentsOfDirectory(atPath: out.path)).isEmpty, "cancelled stage left behind")
+
+        let candidate = work.appendingPathComponent("Parallel.app")
+        var report = ACReport()
+        var marks = Set<UInt64>()
+        let plan = scan.plan!.ptr
+        try expect(ac_apply(source.path, plan, candidate.path, true, &report, { _, _ in true },
+                            { ino, _, _, _, _, saved in
+            precondition(pthread_equal(caller, pthread_self()) != 0 && saved > 0)
+            let inserted = marks.insert(ino).inserted
+            precondition(inserted)
+        }), report.errorText)
+        let compressed = try Service.scan(candidate.path)
+        try expect(marks.count >= 32 && compressed.report.compressed - scan.report.compressed == marks.count,
+                   "lost copy markers")
+        try expect(ac_compare(source.path, candidate.path, plan, false, &report), report.errorText)
+        // Match size and mode but change one leaf after encoding. Installation
+        // relies on the tree comparison, not a second pass in the encoder.
+        let resource = candidate.appendingPathComponent("Contents/Resources/part-7")
+        let handle = try FileHandle(forWritingTo: resource)
+        try handle.write(contentsOf: Data([255]))
+        try handle.close()
+        try expect(!ac_compare(source.path, candidate.path, plan, false, &report)
+                   && report.errorText.contains("内容不一致") && report.errorText.contains("part-7"), "changed leaf accepted")
+        try expect(!ac_recheck(source.path, candidate.path, plan, ACBefore, &report), "reused failed comparison")
+        print("Parallel app: progress, cancellation, markers and byte comparison verified")
+    }
+
     static func checkContentsExchange(_ source: URL, _ candidate: URL) throws {
         let original = try Service.scan(source.path, policy: Policy())
         let plan = original.plan!
@@ -260,10 +302,20 @@ struct Smoke {
             .write(to: bundle.appendingPathComponent("Contents/Info.plist"))
         try fm.createDirectory(at: bundle.appendingPathComponent("Contents/Resources"), withIntermediateDirectories: false)
         try data.write(to: bundle.appendingPathComponent("Contents/Resources/resource.dat"))
+        for i in 0..<40 {
+            let size = [511, 8192, 65536, 65537, 150001][i % 5]
+            try Data(repeating: UInt8(i), count: size)
+                .write(to: bundle.appendingPathComponent("Contents/Resources/part-\(i)"))
+        }
         _ = try Service.output("/usr/bin/codesign", ["-fs", "-", bundle.path])
         try expect(try !Service.scan(macOS.path).report.canWrite, "bundle interior")
         let original = try Service.scan(bundle.path, policy: policy)
         try expect(Service.replacementRestriction(bundle, owner: 0)?.contains("root") == true, "root-owned preflight")
+        do {
+            try Service.preflightDeveloperID(bundle.path)
+            throw Problem("ad hoc signature accepted for admin authorization")
+        } catch let p as Problem where p.message.contains("Developer ID") {}
+        try checkParallelCopy(bundle, work, original)
         let wrapped = work.appendingPathComponent("Wrapped.app")
         try fm.copyItem(at: bundle, to: wrapped)
         try checkContentsExchange(wrapped, work.appendingPathComponent("WrappedCopy.app"))
@@ -330,6 +382,13 @@ struct Smoke {
             throw Problem("invalid app signature accepted")
         } catch let p as Problem where p.message.contains("签名校验失败") {}
         try expect(try fm.contentsOfDirectory(atPath: invalid.path).isEmpty, "invalid export left staging")
+        do {
+            _ = try Service.compressApp(bundle.path, cached: original, recycle: { _ in fatalError() })
+            throw Problem("invalid app replaced")
+        } catch let p as Problem where p.message.contains("签名校验失败") {}
+        try expect(try Service.scan(bundle.path).report.rootID == original.report.rootID, "invalid original moved")
+        try expect(try !fm.contentsOfDirectory(atPath: work.path).contains { $0.hasPrefix(".apfs-exchange-") },
+                   "invalid replacement left staging")
         print("Signed app: verified \(exported.receipt.saving) bytes, copy launched")
         let history = ac_activity(tree.path) { true }
         try expect(!history.complete, "cancelled replay")

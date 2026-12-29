@@ -25,7 +25,8 @@ both exchange boundaries, rollback identity, and preservation of ACLs and
 extended attributes. It exercises status-time changes with and without real
 changes to bytes or labels, including writes with the original mtime restored.
 It tests passive resource reads, conflicting memory mappings, live savings,
-batch failure isolation and cancellation without requesting administrator access.
+parallel copy cancellation, changed leaves, and batch failure isolation
+without requesting administrator access.
 
 ### Keeping App Management access across updates
 
@@ -136,6 +137,12 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   some bookmarks or grants may need renewal. Ordinary replacement requires
   a user-owned bundle with a writable parent. macOS may ask for App Management
   access.
+- Only files in a private app copy are encoded concurrently. Large files
+  share a smaller concurrency limit because they already encode multiple
+  blocks in parallel. For user-owned apps, original signature verification
+  overlaps staging. Before exchange, the full tree comparison reads back
+  every compressed file against the original, so there is no separate
+  encoder readback. Exports and in-place folder writes retain that check.
 - **需要管理员授权** is a separate, optional path for third-party Developer ID
   bundles directly under `/Applications`. It requires a valid deep signature
   on all architectures, only `Contents` in the wrapper, uniform `root:wheel`
