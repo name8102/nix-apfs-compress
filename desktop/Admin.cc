@@ -7,6 +7,7 @@
 #include "cold.hh"
 #include <charconv>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <pwd.h>
 #include <signal.h>
@@ -89,11 +90,19 @@ bool succeeded(pid_t pid)
     return WIFEXITED(status) && !WEXITSTATUS(status);
 }
 
-void verify(const std::string &path)
+void verify(const std::string &path, const std::function<void()> &recheck = {})
 {
     const char *args[] = {"/usr/bin/codesign", "--verify", "--strict", "--deep", "--all-architectures",
         "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", path.c_str(), nullptr};
-    require(succeeded(spawn(args)), "仅支持通过完整签名验证的第三方 Developer ID 应用", path);
+    auto pid = spawn(args);
+    try {
+        if (recheck) recheck();
+    } catch (...) {
+        // The caller may roll back as soon as we throw.
+        succeeded(pid);
+        throw;
+    }
+    require(succeeded(pid), "仅支持通过完整签名验证的第三方 Developer ID 应用", path);
 }
 
 // Check device/inode pairs across users, not a substring of a displayed path.
@@ -260,7 +269,6 @@ void replace(const std::string &apps, const std::string &name, const std::string
     const auto b = identity(candidate.fd), compressed = contents(candidate.fd);
     auto records = compress(copy, candidate.fd);
     emit("P 比对全部内容、属主、权限和安全标签");
-    verify(copy);
     ACReport report{};
     report.device = device;
     report.rootID = b.st_ino;
@@ -294,8 +302,7 @@ void replace(const std::string &apps, const std::string &name, const std::string
     std::string dest = name;
     try {
         require(aligned(true), "交换后身份异常", source);
-        verify(source);
-        recheck(true, true);
+        verify(source, [&] { recheck(true, true); });
         require(aligned(true) && matches(AT_FDCWD, trash.c_str(), trashRoot), "应用或废纸篓已更换", source);
         if (::renameatx_np(stage.fd, name.c_str(), bin.fd, dest.c_str(), RENAME_EXCL)) {
             if (errno != EEXIST) check(-1, "原件移入废纸篓");

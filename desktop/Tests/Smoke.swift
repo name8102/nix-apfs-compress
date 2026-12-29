@@ -71,6 +71,30 @@ struct Smoke {
         print("Parallel app: progress, cancellation, markers and byte comparison verified")
     }
 
+    // Enter at the transaction boundary with two equal trees carrying the
+    // same broken signature. The file recheck alone would accept them.
+    static func checkPublishedSignatureFailure(_ source: URL, _ candidate: URL) throws {
+        let scan = try Service.scan(source.path, policy: Policy())
+        let plan = scan.plan!
+        var r = ACReport()
+        try expect(ac_apply(source.path, plan.ptr, candidate.path, true, &r,
+                            { _, _ in true }, { _, _, _, _, _, _ in }), "stage invalid fixture")
+        try expect(ac_compare(source.path, candidate.path, plan.ptr, true, &r), r.errorText)
+        let exchange = Replacement(source: source.path, backup: candidate.path,
+                                   originalID: scan.report.rootID, report: r)
+        var discard = false
+        do {
+            _ = try exchange.exchange(plan: plan, canDiscard: &discard) { _ in
+                fatalError("recycled original despite failed signature")
+            }
+            throw Problem("published invalid signature")
+        } catch let p as Problem where p.message.contains("原应用已恢复") && p.message.contains("签名校验失败") {}
+        var info = stat()
+        try expect(discard && lstat(source.path + "/Contents", &info) == 0 && info.st_ino == r.originalContents,
+                   "signature failure did not restore original Contents")
+        print("Published signature: rolled back despite matching bytes and metadata")
+    }
+
     static func checkContentsExchange(_ source: URL, _ candidate: URL) throws {
         let original = try Service.scan(source.path, policy: Policy())
         let plan = original.plan!
@@ -389,6 +413,7 @@ struct Smoke {
         try expect(try Service.scan(bundle.path).report.rootID == original.report.rootID, "invalid original moved")
         try expect(try !fm.contentsOfDirectory(atPath: work.path).contains { $0.hasPrefix(".apfs-exchange-") },
                    "invalid replacement left staging")
+        try checkPublishedSignatureFailure(bundle, work.appendingPathComponent("InvalidCopy.app"))
         print("Signed app: verified \(exported.receipt.saving) bytes, copy launched")
         let history = ac_activity(tree.path) { true }
         try expect(!history.complete, "cancelled replay")

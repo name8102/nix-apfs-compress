@@ -98,8 +98,12 @@ struct Replacement: Codable {
         canDiscard = false
         do {
             guard identities(swapped: true) else { throw Problem("交换后的应用身份异常") }
-            try Service.verify(source)
-            guard ac_recheck(source, backup, plan.ptr, ACExchanged, &errorReport) else { throw Problem(errorReport.errorText) }
+            let finishSignature = try Service.beginSignatureCheck(source)
+            let unchanged = ac_recheck(source, backup, plan.ptr, ACExchanged, &errorReport)
+            // Never move either tree while codesign is still reading it.
+            try finishSignature()
+            guard unchanged else { throw Problem(errorReport.errorText) }
+            guard identities(swapped: true) else { throw Problem("复核期间应用身份发生变化") }
             return try recycle(URL(fileURLWithPath: backup))?.path
         } catch {
             guard identities(swapped: true),

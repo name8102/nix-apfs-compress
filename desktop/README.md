@@ -128,7 +128,7 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   Cask links and package receipts are provenance hints, not continuous history.
 - **压缩应用…** (or double-click a bundle) asks once. Quit the application
   and its helpers first. The app checks occupancy and prepares a sibling
-  APFS clone for user-owned applications. It checks signatures and
+  APFS clone for user-owned applications. It verifies the original signature and
   compares every file, symlink, owner, group, mode, ACL and visible attribute
   before swapping the two directories at the original path. Quarantine and
   MAC labels must match. macOS can assign a different provenance token to
@@ -142,7 +142,8 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   blocks in parallel. For user-owned apps, original signature verification
   overlaps staging. Before exchange, the full tree comparison reads back
   every compressed file against the original, so there is no separate
-  encoder readback. Exports and in-place folder writes retain that check.
+  encoder readback or signature check on the staged replacement. Exports
+  retain both checks; in-place folder writes retain the readback.
 - **需要管理员授权** is a separate, optional path for third-party Developer ID
   bundles directly under `/Applications`. It requires a valid deep signature
   on all architectures, only `Contents` in the wrapper, uniform `root:wheel`
@@ -159,7 +160,10 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   exchange, if only a status time changed, the app checks the affected
   entry's bytes or link target and ACLs and attributes against digests
   recorded during comparison. A changed security label is not ignored.
-- After rechecking the published application, the original goes to Trash.
+- After the swap, the new app is visible at its installation path while
+  signature verification runs alongside the file checks on both trees.
+  Keep the app closed until both checks finish. Only if both pass and the
+  identities still match does the original go to Trash.
   **Space is not reclaimed while Trash still holds the original blocks.**
   Launch and check the compressed app before discarding its old version.
   To restore, quit the app, move the compressed bundle aside, and drag the

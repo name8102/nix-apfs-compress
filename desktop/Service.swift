@@ -218,7 +218,7 @@ enum Service {
         }
     }
 
-    private static func checkSignature(_ path: String) throws -> () throws -> Void {
+    static func beginSignatureCheck(_ path: String) throws -> () throws -> Void {
         let wait = try launch("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", path])
         return {
             do { _ = try wait() }
@@ -227,7 +227,7 @@ enum Service {
     }
 
     static func verify(_ path: String) throws {
-        try checkSignature(path)()
+        try beginSignatureCheck(path)()
     }
 
     // Reject unsupported signers before prompting. The privileged worker
@@ -377,7 +377,7 @@ enum Service {
         var r = ACReport()
         // Only a disposable private tree is written until both checks pass.
         // Wait before considering either export or exchange (also on failure).
-        let signature = try copy.map { _ in try checkSignature(source) }
+        let signature = try copy.map { _ in try beginSignatureCheck(source) }
         let ok = ac_apply(source, plan.ptr, copy, installing, &r, progress) { ino, size, sec, ns, blocks, saving in
             receipt.entries[Mark(inode: ino, size: size, seconds: sec, nanos: ns, blocks: blocks)] = saving
         }
@@ -387,24 +387,26 @@ enum Service {
             throw NoSavings()
         }
         if let copy {
-            phase("校验副本签名")
-            try verify(copy)
             if installing {
                 phase("比对全部文件、权限和安全标签")
                 let preserve = try Replacement.preserveRoot(source)
                 guard r.errors == 0, ac_compare(source, copy, plan.ptr, preserve, &r) else {
                     throw Problem(r.errorText.isEmpty ? "副本有文件无法读取，原应用未动。" : r.errorText)
                 }
-                // Both signatures passed and every byte was compared. The
-                // exchange rechecks both snapshots and the published signature.
                 try requireIdle(source, scan: scan)
                 phase("原路径替换并复核")
                 let exchange = Replacement(source: source, backup: copy, originalID: scan.report.rootID, report: r)
                 receipt.contentsID = exchange.contents?.compressed
                 r.rootID = exchange.installedID
                 receipt.originalInTrash = try exchange.exchange(plan: plan, canDiscard: &canDiscard, recycle: recycle)
-            } else if renamex_np(copy, destination, UInt32(RENAME_EXCL)) != 0 {
-                throw Problem("导出失败：\(String(cString: strerror(errno)))")
+            } else {
+                // Exports have neither a full tree comparison nor a rollback
+                // boundary at the destination. Verify before publishing.
+                phase("校验副本签名")
+                try verify(copy)
+                guard renamex_np(copy, destination, UInt32(RENAME_EXCL)) == 0 else {
+                    throw Problem("导出失败：\(String(cString: strerror(errno)))")
+                }
             }
         }
         receipt.beforeBytes = scan.report.allocated
