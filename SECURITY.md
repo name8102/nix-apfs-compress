@@ -13,8 +13,9 @@ Never include tokens, full launchd environments, Nix configuration or key files.
   package is suitable for privileged Store maintenance. Do not run code from a writable
   checkout, an archive, or an unreviewed fork with sudo.
 - The desktop app never needs to run as root. Its [optional one-shot worker](desktop/README.md#enabling-one-time-authorization)
-  is a separate, pinned, root-owned executable for a single signed application
-  in `/Applications`. It is not a general privileged file writer. Do not grant
+  is a separate, pinned, root-owned executable restricted to a fixed list of
+  signed applications in `/Applications`. It cannot accept additional targets
+  after authorization and is not a general privileged file writer. Do not grant
   passwordless access or weaken file permissions to enable it.
 - Backfill uses a private same-volume clone and journal. It checks permissions,
   NAR hashes and identities before replacing a registered path. Repacking an

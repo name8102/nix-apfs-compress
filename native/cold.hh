@@ -144,6 +144,16 @@ struct Workspace {
     }
 };
 
+// Only the two large-file lanes can retain more than one codec batch.
+// This is a ceiling, not an eager allocation: pages are touched as filled.
+inline constexpr size_t outputLimit = 192u << 20;
+inline uint64_t deferredBudget(const struct stat &st, uint64_t percent)
+{
+    const uint64_t allocated = st.st_blocks * 512;
+    if (!allocated) return 0;
+    return std::max<uint64_t>(1, std::min(allocated - 1, allocated * (100 - percent) / 100));
+}
+
 struct Temp {
     int parent;
     std::string name = temporaryName();
@@ -226,6 +236,7 @@ struct Job {
     Index &index;
     Workspace &workspace;
     bool rootWritable;
+    bool deferWrites = false;
     uint64_t hits=0, reusedBytes=0, cooling=0;
     uint64_t files=0, tested=0, passed=0, saved=0, checkedBytes=0, shared=0, protectedFiles=0, busy=0, locked=0;
 
@@ -300,15 +311,16 @@ struct Job {
         // A positive memo only describes the codec. The directory and creating
         // process can give today's replacement different labels from yesterday's.
         // Keep support for writable descendants of a read-only root.
-        int stage = (apply || probe) && rootWritable ? workspace.open() : dir;
-        Temp tmp(stage, apply || probe);
-        if (apply || probe) {
+        auto budget = apply && deferWrites ? deferredBudget(st, percent) : 0;
+        std::optional<Temp> stage;
+        auto openStage = [&] {
+            stage.emplace(rootWritable ? workspace.open() : dir, true);
             ++probes;
-            if (!compatible(src.fd, tmp.out.fd)) {
-                blockedEstimate += old.value_or(0);
-                return;
-            }
-        }
+            if (compatible(src.fd, stage->out.fd)) return true;
+            blockedEstimate += old.value_or(0);
+            return false;
+        };
+        if ((apply || probe) && !budget && !openStage()) return;
         if (old && !apply) {
             ++hits;
             reusedBytes += allocated;
@@ -316,15 +328,24 @@ struct Job {
             saved += *old;
             return;
         }
-        int fd = apply ? tmp.out.fd : -1;
+        int fd = apply && !budget ? stage->out.fd : -1;
         ++tested;
         checkedBytes += allocated;
         // Reuse the encoder pool across files, not the Store inode bookkeeping.
         current()->written.clear();
         Writer writer(fd, *current(), st.st_size);
+        if (budget) writer.deferOutput(budget, outputLimit);
         Hash input;
         writer.readFrom(src.fd, [] {}, [&](std::string_view bytes) { if (apply) input(bytes); });
-        if (!writer.finish(false)) { index.remember(st, 0); return; }
+        if (!writer.finish(false)) {
+            if (!budget) index.remember(st, 0);
+            return;
+        }
+        if (budget) {
+            if (!openStage()) return;
+            fd = stage->out.fd;
+            writer.commit(fd, src.fd);
+        }
         uint64_t after = writer.estimatedBytes();
         struct stat out{};
         if (apply) {
@@ -338,6 +359,7 @@ struct Job {
             return;
         }
         if (apply) {
+            auto &tmp = *stage;
             if (out.st_gid != st.st_gid)
                 check(::fchown(fd, -1, st.st_gid), "preserve group");
             check(::fchmod(fd, st.st_mode & 0777), "preserve mode");

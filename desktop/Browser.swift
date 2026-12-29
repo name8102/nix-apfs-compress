@@ -187,7 +187,9 @@ final class Browser: ObservableObject {
     private func confirm(_ items: [Target]) {
         let batch = Batch(selected: items)
         guard !batch.ready.isEmpty else {
-            message = items.count == 1 ? items[0].restriction : "所选项目均不支持原位压缩。"
+            if items.count > 1 && items.allSatisfy({ $0.app && CompressionFilter.compressed.matches($0) }) {
+                notice = "所选应用均已压缩。"
+            } else { message = items.count == 1 ? items[0].restriction : "没有可压缩的项目。" }
             return
         }
         guard Totals(batch.ready).overlapping == 0 else {
@@ -283,13 +285,15 @@ final class Browser: ObservableObject {
 
     func apply(_ batch: Batch) {
         guard !busy, !batch.ready.isEmpty else { return }
-        let count = batch.selected.count
+        let count = batch.ready.count
         run("正在压缩", write: true) { [self] progress in
-            if count == 1 { try await single(batch.selected[0], progress: progress); return }
+            if batch.selected.count == 1 { try await single(batch.selected[0], progress: progress); return }
+            let session = Admin.Session(batch.requests, batch: true)
             let result = await batch.execute(stop: { self.stopping }) { item, offset in
                 self.canStopQueue = offset < count - 1
-                return try await self.process(item, prefix: "\(offset + 1)/\(count) · ", progress: progress)
+                return try await self.process(item, batch: session, prefix: "\(offset + 1)/\(count) · ", progress: progress)
             }
+            await Task.detached { session.close() }.value
             batchResult = result
             showResult = true
             notice = "完成 \(result.completed) · 跳过 \(result.skipped) · 异常 \(result.issues) · 节省 " + bytes(result.saving)
@@ -306,7 +310,7 @@ final class Browser: ObservableObject {
         reconcileSelection()
     }
 
-    private func process(_ item: Target, folder: URL? = nil, prefix: String,
+    private func process(_ item: Target, folder: URL? = nil, batch: Admin.Session? = nil, prefix: String,
                          progress: @escaping ACProgress) async throws -> (Receipt, String?) {
         let current = token
         phase = prefix + item.name
@@ -319,7 +323,7 @@ final class Browser: ObservableObject {
             }
         }
         let (record, warning, refreshed) = try await Task.detached(priority: .userInitiated) {
-            let result = try Service.compress(item, exportTo: folder, progress: progress, phase: update)
+            let result = try Service.compress(item, exportTo: folder, batch: batch, progress: progress, phase: update)
             var issues = [result.warning].compactMap { $0 }
             do { try result.receipt.save() }
             catch { issues.append("记录保存失败：" + error.localizedDescription) }

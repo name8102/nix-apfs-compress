@@ -196,6 +196,24 @@ struct Smoke {
         // No receipt or UI state is needed to see compression on a later scan.
         let original = Totals(items)
         try expect(original.compressed == 0 && original.fraction == 0, "initial status")
+        var existing = Target.make(work.appendingPathComponent("Install.app").path, .apps)
+        existing.scan = try Service.scan(existing.path)
+        try expect(CompressionFilter.compressed.matches(existing), "missing compressed fixture")
+        try expect(Batch(selected: [existing]).ready.count == 1, "explicit retry disabled")
+        var stale = existing
+        stale.scan?.report.compressed = 0
+        do {
+            _ = try Service.compress(stale, batch: Admin.Session([], batch: true))
+            throw Problem("stale batch selection not skipped")
+        } catch is AlreadyCompressed {}
+        existing.needsAdministrator = true
+        let mixed = Batch(selected: [existing, items[0]])
+        try expect(mixed.admins == 0 && mixed.ready.count == 1 && mixed.requests.isEmpty, "skip before authorization")
+        let skipped = await mixed.execute(stop: { false }) { item, offset in
+            try expect(!item.app && offset == 0, "compressed app counted in queue")
+            throw NoSavings()
+        }
+        try expect(skipped.skipped == 2 && skipped.entries[0].reason == "已压缩", "batch skip reason")
         let held = try FileHandle(forUpdating: URL(fileURLWithPath: items[1].path + "/file"))
         let queue = Batch(selected: items)
         let result = await queue.execute(stop: { false }) { item, _ in
@@ -264,6 +282,19 @@ struct Smoke {
         try fm.createDirectory(at: nested, withIntermediateDirectories: false)
         try data.write(to: nested.appendingPathComponent("binary"))
         let policy = Policy(days: 0, writable: true)
+        let noise = work.appendingPathComponent("Noise")
+        try fm.createDirectory(at: noise, withIntermediateDirectories: false)
+        try Data(UInt8.min...UInt8.max).write(to: noise.appendingPathComponent("bytes"))
+        let rejection = try Service.scan(noise.path, policy: policy)
+        try expect(rejection.report.candidates == 1, "missing no-savings candidate")
+        var prior = stat(), after = stat()
+        try expect(lstat(noise.path, &prior) == 0, "noise directory")
+        do {
+            _ = try Service.apply(noise.path, scan: rejection)
+            throw Problem("unexpected savings")
+        } catch is NoSavings {}
+        try expect(lstat(noise.path, &after) == 0 && prior.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec
+                   && prior.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec, "staged rejected output")
         try expect(try Service.scan(tree.path, policy: Policy()).report.candidates == 0, "recent files")
         try expect(try Service.scan(tree.path, policy: Policy(days: 0)).report.candidates == 0, "writable files")
         do {

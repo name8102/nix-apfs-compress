@@ -1,4 +1,4 @@
-// Single operation, no daemon or user-supplied plans, staging paths or commands.
+// One confirmed list, no daemon or user-supplied file plans, staging paths or commands.
 // This binary does not link the GUI's general directory writer.
 #include "Engine.h"
 #include "apfs-nar.hh"
@@ -184,6 +184,8 @@ struct Stage {
 struct Marker { Stat st; int64_t saving; };
 struct AppManagementDenied {};
 struct NoSavings {};
+struct AlreadyCompressed {};
+struct RecoveryRequired : std::runtime_error { using std::runtime_error::runtime_error; };
 
 std::vector<Marker> compress(const std::string &copy, int root)
 {
@@ -216,12 +218,17 @@ void journal(int dir, const std::string &source, const Stat &a, const Stat &b, c
     check(::fsync(file.fd), "保存交换记录");
 }
 
-void replace(const std::string &apps, const std::string &name, const std::string &trash,
-             uid_t owner, dev_t device, ino_t rootID, ino_t contentsID)
+void validateName(const std::string &name)
 {
     require(name.size() > 4 && name.size() <= NAME_MAX && name.front() != '.' && name.ends_with(".app")
             && name.find('/') == std::string::npos && std::none_of(name.begin(), name.end(),
                [](unsigned char c) { return c < 32 || c == 127; }), "无效的应用名称", "");
+}
+
+void replace(const std::string &apps, const std::string &name, const std::string &trash,
+             uid_t owner, dev_t device, ino_t rootID, ino_t contentsID, bool batch)
+{
+    validateName(name);
     auto source = apps + "/" + name;
     Fd applications(::open(apps.c_str(), directory));
     Fd root(::openat(applications.fd, name.c_str(), directory));
@@ -252,6 +259,10 @@ void replace(const std::string &apps, const std::string &name, const std::string
     emit("P 检查签名、权限和占用");
     // Bind validation, comparison and both exchange guards to one snapshot.
     bundle::Pair pair(source);
+    if (batch && std::any_of(pair.original.begin(), pair.original.end(), [](const auto &entry) {
+        const auto &st = entry.second.st;
+        return S_ISREG(st.st_mode) && (st.st_flags & UF_COMPRESSED);
+    })) throw AlreadyCompressed{};
     validate(source, pair.original, a.st_gid);
     verify(source);
     idle(source, pair.original);
@@ -311,17 +322,83 @@ void replace(const std::string &apps, const std::string &name, const std::string
         }
     } catch (const std::exception &e) {
         auto keep = "无法确认是否已恢复，请保留原安装及暂存目录 " + work.path + "。" + e.what();
-        if (!aligned(true) || swap() || !aligned(false)) throw std::runtime_error(keep);
+        if (!aligned(true) || swap() || !aligned(false)) throw RecoveryRequired(keep);
         try {
             verify(source);
             recheck(false, true);
             work.discard = true;
-        } catch (...) { throw std::runtime_error(keep); }
+        } catch (...) { throw RecoveryRequired(keep); }
         throw std::runtime_error(std::string("原应用已恢复。") + e.what());
     }
     // Commit point. Never roll back from a user-controlled location.
     work.discard = true;
     emit("T " + trash + "/" + dest);
+}
+struct Target {
+    std::string name;
+    dev_t device;
+    ino_t root, contents;
+};
+
+std::vector<Target> targets(int argc, char **argv, bool batch)
+{
+    if (argc < 6 || (argc - 2) % 4 || argc > 2 + 512 * 4 || (!batch && argc != 6))
+        throw std::runtime_error("无效的授权清单");
+    std::vector<Target> list;
+    std::set<std::pair<dev_t, ino_t>> roots;
+    for (int i = 2; i < argc; i += 4) {
+        validateName(argv[i]);
+        auto dev = number(argv[i + 1]);
+        auto root = number(argv[i + 2]);
+        if (dev > INT32_MAX || !roots.emplace(dev, root).second)
+            throw std::runtime_error("重复或无效的应用身份");
+        list.push_back({argv[i], dev_t(dev), root, number(argv[i + 3])});
+    }
+    return list;
+}
+
+void report(const std::exception &error, bool fatal = false)
+{
+    std::string reason(error.what());
+    for (char &c : reason) if (c == '\n' || c == '\r') c = ' ';
+    emit((fatal ? "F " : "E ") + reason);
+}
+
+// The authenticated argv fixes all authority. stdin can only advance to a
+// later 1-based entry or end the session. Never start the next app eagerly.
+template<class Operation>
+void serve(const std::vector<Target> &list, Operation operation)
+{
+    emit("R");
+    size_t last = 0;
+    char command[16];
+    while (last < list.size() && std::fgets(command, sizeof(command), stdin)) {
+        std::string_view line(command);
+        if (!line.ends_with('\n')) return;
+        auto index = number(line.substr(0, line.size()-1));
+        if (index <= last || index > list.size()) return;
+        last = index;
+        bool halt = false;
+        try {
+            operation(list[index - 1]);
+        } catch (const NoSavings &) {
+            emit("N");
+        } catch (const AlreadyCompressed &) {
+            emit("K");
+        } catch (const AppManagementDenied &) {
+            emit("A");
+            halt = true;
+        } catch (const RecoveryRequired &e) {
+            report(e, true);
+            halt = true;
+        } catch (const std::exception &e) {
+            report(e);
+        }
+        // The per-item Stage destructor has run. Only now can the GUI
+        // distinguish an interrupted exchange from an ordinary rejection.
+        emit("D " + std::to_string(index));
+        if (halt) return;
+    }
 }
 }
 
@@ -331,7 +408,7 @@ int main(int argc, char **argv)
         ::signal(SIGPIPE, SIG_IGN);
         ::umask(0077);
         check(::chdir("/"), "切换工作目录");
-        if (argc != 5 || ::getuid() || ::geteuid() || ::getegid() || !::getenv("SUDO_UID"))
+        if (argc < 2 || ::getuid() || ::geteuid() || ::getegid() || !::getenv("SUDO_UID"))
             throw std::runtime_error("只能通过一次性管理员授权运行");
         auto uid = number(::getenv("SUDO_UID"));
         auto user = uid < UINT32_MAX ? ::getpwuid(uid) : nullptr;
@@ -339,20 +416,14 @@ int main(int argc, char **argv)
             throw std::runtime_error("无法核实本地用户");
         std::string trash = std::string(user->pw_dir) + "/.Trash";
         check(::setenv("NIX_APFS_NAR", "1", 1), "启用压缩");
-        auto dev = number(argv[2]);
-        if (dev > INT32_MAX) throw std::runtime_error("无效的卷身份");
-        replace("/Applications", argv[1], trash, uid, dev, number(argv[3]), number(argv[4]));
+        bool batch = std::string_view(argv[1]) == "batch";
+        if (!batch && std::string_view(argv[1]) != "single") return 1;
+        auto list = targets(argc, argv, batch);
+        serve(list, [&](const Target &app) {
+            replace("/Applications", app.name, trash, uid, app.device, app.root, app.contents, batch);
+        });
         return 0;
-    } catch (const NoSavings &) {
-        std::puts("N");
-        return 1;
-    } catch (const AppManagementDenied &) {
-        std::puts("A");
-        return 1;
-    } catch (const std::exception &e) {
-        std::string reason(e.what());
-        for (char &c : reason) if (c == '\n' || c == '\r') c = ' ';
-        std::printf("E %s\n", reason.c_str());
+    } catch (const std::exception &) {
         return 1;
     }
 }

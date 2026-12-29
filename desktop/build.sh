@@ -33,10 +33,12 @@ mkdir -p "$out/once"
 swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Batch.swift desktop/Discovery.swift desktop/Replacement.swift desktop/Admin.swift
        "$out/Engine.o" "$out/Activity.o" "$out/AdminLaunch.o" -lc++ -lcompression -lz -lsqlite3 -framework CoreServices)
 if [[ "${1:-}" == test ]]; then
-    if "$once" Fixture.app 1 2 3 >/dev/null; then
+    if "$once" single Fixture.app 1 2 3 >/dev/null; then
         echo "The worker must reject an unprivileged invocation" >&2
         exit 1
     fi
+    /usr/bin/clang++ "${flags[@]}" desktop/Tests/Session.cc -lcompression -lz -o "$out/test-session"
+    "$out/test-session"
     /usr/bin/swiftc "${swift[@]}" desktop/Tests/Smoke.swift -o "$out/test"
     exec "$out/test"
 fi

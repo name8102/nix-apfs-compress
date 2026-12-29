@@ -4,6 +4,10 @@ struct NoSavings: LocalizedError {
     var errorDescription: String? { "没有符合条件且能节省至少 10% 的文件。" }
 }
 
+struct AlreadyCompressed: LocalizedError {
+    var errorDescription: String? { "已压缩" }
+}
+
 struct AuthorizationStopped: LocalizedError {
     let timeout: Bool
     var errorDescription: String? { timeout ? "授权超时。" : "授权未完成。" }
@@ -69,7 +73,28 @@ struct Totals {
 struct Batch: Identifiable {
     let id = UUID()
     let selected: [Target]
-    var ready: [Target] { selected.filter { $0.restriction == nil } }
+    let requests: [Admin.Request]
+
+    init(selected: [Target]) {
+        self.selected = selected
+        requests = selected.compactMap { item in
+            guard item.needsAdministrator, Self.skipReason(item, multi: selected.count > 1) == nil,
+                  let scan = item.scan else { return nil }
+            return Admin.Request(URL(fileURLWithPath: item.path), scan.report)
+        }
+    }
+
+    func skipReason(_ item: Target) -> String? {
+        Self.skipReason(item, multi: selected.count > 1)
+    }
+
+    private static func skipReason(_ item: Target, multi: Bool) -> String? {
+        if multi && item.app && CompressionFilter.compressed.matches(item) {
+            return AlreadyCompressed().localizedDescription
+        }
+        return item.restriction
+    }
+    var ready: [Target] { selected.filter { skipReason($0) == nil } }
     var admins: Int { ready.filter(\.needsAdministrator).count }
 
     struct Entry: Identifiable {
@@ -96,12 +121,14 @@ struct Batch: Identifiable {
                  operation: (Target, Int) async throws -> (Receipt, String?)) async -> Result {
         var report = Result()
         var halted = false
-        for (offset, item) in selected.enumerated() {
-            let reason = halted || stop() ? "未开始" : item.restriction
+        var offset = 0
+        for item in selected {
+            let reason = halted || stop() ? "未开始" : skipReason(item)
             if let reason {
                 report.entries.append(Entry(item: item, receipt: nil, reason: reason, skipped: true))
                 continue
             }
+            defer { offset += 1 }
             do {
                 let (receipt, warning) = try await operation(item, offset)
                 report.entries.append(Entry(item: item, receipt: receipt, reason: warning, skipped: false))
@@ -109,7 +136,7 @@ struct Batch: Identifiable {
             } catch {
                 let denied = error is Replacement.AppManagementDenied
                 let reason = denied ? "请在「App 管理」中允许 APFS Compact。" : error.localizedDescription
-                report.entries.append(Entry(item: item, receipt: nil, reason: reason, skipped: error is NoSavings))
+                report.entries.append(Entry(item: item, receipt: nil, reason: reason, skipped: error is NoSavings || error is AlreadyCompressed))
                 if denied || error is AuthorizationStopped || error is RecoveryRequired { halted = true }
             }
         }

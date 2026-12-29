@@ -47,8 +47,11 @@ typedef struct {
     int64_t modified, replaced, metadata;
     bool complete;
 } ACActivity;
-int ac_authorize(const char *tool, const char *name, int32_t device, uint64_t root, uint64_t contents,
-                 void (^event)(const char *line));
+typedef struct ACAdminSession ACAdminSession;
+ACAdminSession *ac_admin_create(const char *tool, bool batch);
+void ac_admin_close(ACAdminSession *session);
+bool ac_admin_add(ACAdminSession *session, const char *name, int32_t device, uint64_t root, uint64_t contents);
+int ac_admin_run(ACAdminSession *session, unsigned index, void (^event)(const char *line));
 ACActivity ac_activity(const char *path, bool (^cancelled)(void));
 
 #ifdef __cplusplus

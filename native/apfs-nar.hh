@@ -92,8 +92,8 @@ class Writer {
     static constexpr size_t forkThreshold = 16384;
     struct Header { uint32_t magic, type; uint64_t length; };
     static_assert(sizeof(Header) == 16);
-    // A negative fd is an explicit sizing pass for the offline inventory.
-    // Store callers always use start(), which validates a live APFS fd.
+    // A negative fd is a sizing pass unless the caller requests deferred
+    // output. Store callers always use start() with a live APFS fd.
     int fd;
     uint64_t predicted = 0;
     Session &session;
@@ -118,6 +118,11 @@ class Writer {
     std::unique_ptr<unsigned char[]> input, output, scratch;
     std::array<size_t, maxWidth> lengths{};
     std::vector<uint32_t> offsets;
+    uint64_t budget = 0;
+    size_t capacity = 0;
+    size_t inlineBytes = 0;
+    bool prepared = false;
+    std::unique_ptr<unsigned char[]> retained;
 
     // No exception, allocation, fd access or TLS lookup on encoder threads.
     static void encode(void *context, size_t i) noexcept
@@ -150,7 +155,7 @@ class Writer {
             const auto n = lengths[i];
             if (!n || n > UINT32_MAX - offsets.back())
                 throw std::runtime_error("invalid APFS NAR block length");
-            if (fd >= 0 && i) std::memmove(output.get() + packed, output.get() + i * chunk * 2, n);
+            if ((fd >= 0 || budget) && i) std::memmove(output.get() + packed, output.get() + i * chunk * 2, n);
             packed += n;
             offsets.push_back(offsets.back() + static_cast<uint32_t>(n));
         }
@@ -160,6 +165,15 @@ class Writer {
         if (fd >= 0)
             check(::fsetxattr(fd, "com.apple.ResourceFork", output.get(), packed,
                 start, 0), "write APFS NAR batch");
+        else if (budget && size > width * chunk) {
+            // Single-batch files already fit in output. Beyond the RAM
+            // ceiling, continue counting without spilling a partial file.
+            if (offsets.back() > capacity) retained.reset();
+            else {
+                if (!retained) retained.reset(new unsigned char[capacity]);
+                std::memcpy(retained.get() + (start - offsets.front()), output.get(), packed);
+            }
+        }
         session.payload += packed;
         session.blocks += count;
         batchStart += used;
@@ -245,13 +259,22 @@ public:
 
     bool buffered() const { return used == size; }
 
+    // Delay creation of a private output inode, not encoding. Even a tiny
+    // inline result may use zero blocks, so the limit must be nonzero.
+    void deferOutput(uint64_t limit, size_t ramLimit)
+    {
+        if (fd >= 0 || remaining != size || !limit || !ramLimit)
+            throw std::runtime_error("invalid deferred APFS output budget");
+        budget = limit;
+        capacity = std::min<uint64_t>(limit, ramLimit);
+    }
+
     uint64_t estimatedBytes() const { return predicted; }
     bool usedFork() const { return offsets.size() > 1; }
 
     bool finish(bool writePlain = true)
     {
         if (remaining) throw std::runtime_error("short NAR contents");
-        size_t indexBytes = sizeof(Header);
         const bool tiny = size < 512;
         const bool small = size < forkThreshold;
         size_t n = 0;
@@ -275,25 +298,61 @@ public:
             if (!n) throw std::runtime_error("APFS inline LZFSE encoding failed");
         }
         if (small && n <= 3802 - sizeof(Header)) {
-            if (fd < 0) {
-                predicted = sizeof(Header) + n <= 128 ? 0 : 4096;
-                return true;
-            }
-            if (!tiny) std::memmove(payload, output.get(), n);
-            Header h{0x636d7066,tiny ? 3u : 11u,size};
-            std::memcpy(output.get(), &h, sizeof(h));
-            check(::fsetxattr(fd,"com.apple.decmpfs",output.get(),sizeof(h)+n,0,XATTR_CREATE),
-                "write inline APFS data");
-            session.payload += n;
-            ++session.blocks;
+            inlineBytes = n;
+            predicted = sizeof(Header) + n <= 128 ? 0 : 4096;
         } else {
             if (used && !emit(small)) return plain(writePlain);
-            const auto bytes = offsets.size()*sizeof(uint32_t);
-            if (offsets.front()!=bytes) throw std::runtime_error("APFS NAR index mismatch");
-            if (fd < 0) {
-                predicted = (uint64_t(offsets.back()) + 4095) & ~uint64_t(4095);
-                return true;
+            if (offsets.front() != offsets.size() * sizeof(uint32_t))
+                throw std::runtime_error("APFS NAR index mismatch");
+            predicted = (uint64_t(offsets.back()) + 4095) & ~uint64_t(4095);
+        }
+        if (fd < 0) {
+            prepared = budget && predicted <= budget;
+            return !budget || prepared;
+        }
+        publish();
+        return true;
+    }
+
+    void commit(int file, int src)
+    {
+        if (!prepared || fd >= 0 || file < 0)
+            throw std::runtime_error("invalid deferred APFS commit");
+        fd = file;
+        if (!inlineBytes) {
+            if (!retained && size > width * chunk) {
+                // Only an accepted output above the cap needs a second pass.
+                if (::lseek(src, 0, SEEK_SET) != 0) throw std::runtime_error("cannot rewind APFS source");
+                Writer stream(file, session, size);
+                if (!stream.fromFile(src, [] {})) throw std::runtime_error("APFS source changed during replay");
+                return;
             }
+            auto data = retained ? retained.get() : output.get();
+            const auto end = offsets.back();
+            for (size_t pos = offsets.front(); pos < end;) {
+                auto n = std::min<size_t>(end - pos, maxWidth * chunk);
+                check(::fsetxattr(fd, "com.apple.ResourceFork", data, n, pos, 0), "write deferred APFS data");
+                pos += n;
+                data += n;
+            }
+        }
+        publish();
+    }
+
+private:
+    void publish()
+    {
+        size_t indexBytes = sizeof(Header);
+        if (inlineBytes) {
+            if (size >= 512) std::memmove(output.get() + sizeof(Header), output.get(), inlineBytes);
+            Header h{0x636d7066,size < 512 ? 3u : 11u,size};
+            std::memcpy(output.get(), &h, sizeof(h));
+            check(::fsetxattr(fd,"com.apple.decmpfs",output.get(),sizeof(h)+inlineBytes,0,XATTR_CREATE),
+                "write inline APFS data");
+            session.payload += inlineBytes;
+            ++session.blocks;
+        } else {
+            const auto bytes = offsets.size()*sizeof(uint32_t);
             check(::fsetxattr(fd,"com.apple.ResourceFork",offsets.data(),bytes,0,0),
                 "write APFS NAR index");
             Header h{0x636d7066,12,size};
@@ -310,9 +369,9 @@ public:
         session.written.emplace(st.st_dev, st.st_ino);
         session.index += indexBytes;
         session.logical += size;
-        return true;
     }
 
+public:
     template<class Interrupt, class Observe>
     void readFrom(int src, Interrupt interrupt, Observe && observe)
     {

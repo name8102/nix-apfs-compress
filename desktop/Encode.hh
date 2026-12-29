@@ -40,6 +40,13 @@ bool quarantineMatches(int a, int b)
 
 int64_t encodeCopy(int dir, const char *name, int src, const Stat &st, Workspace &work, Stat &out, bool installing)
 {
+    current()->written.clear();
+    Writer writer(-1, *current(), st.st_size);
+    writer.deferOutput(deferredBudget(st, 10), outputLimit);
+    Hash input;
+    writer.readFrom(src, [] {}, [&](std::string_view data) { if (!installing) input(data); });
+    if (!writer.finish(false)) return 0;
+
     int stage = work.open();
     Temp tmp(stage, false);
     if (::fclonefileat(src, stage, tmp.name.c_str(), CLONE_ACL | CLONE_NOOWNERCOPY)) return 0;
@@ -54,16 +61,11 @@ int64_t encodeCopy(int dir, const char *name, int src, const Stat &st, Workspace
     auto length = ::fgetxattr(fd, key, origin, sizeof(origin), 0, 0);
     if (length < 0 && errno != ENOATTR) return 0;
     check(::ftruncate(fd, 0), "prepare private clone");
-    current()->written.clear();
-    Writer writer(fd, *current(), st.st_size);
+    writer.commit(fd, src);
     // Installation always compares the decompressed bytes with the original
     // in Pair::compare. Only standalone exports need a separate readback.
-    if (installing) {
-        if (!writer.fromFile(src, [] {})) return 0;
-    } else {
-        Hash input, output;
-        writer.readFrom(src, [] {}, [&](std::string_view data) { input(data); });
-        if (!writer.finish(false)) return 0;
+    if (!installing) {
+        Hash output;
         std::array<char, 65536> buf;
         for (;;) {
             auto n = ::read(fd, buf.data(), buf.size());

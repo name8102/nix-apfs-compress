@@ -37,6 +37,60 @@ enum Admin {
             && body.st_uid == 0 && body.st_gid == 0
     }
 
+    // Capture both directory identities before confirmation, including for
+    // apps whose previous updates preserved the outer wrapper.
+    struct Request: Equatable {
+        let name: String
+        let device: Int32
+        let root, contents: UInt64
+
+        init?(_ url: URL, _ r: ACReport) {
+            var body = stat()
+            guard url.deletingLastPathComponent().path == "/Applications",
+                  url.lastPathComponent.hasSuffix(".app"), r.bundle,
+                  lstat(url.path + "/Contents", &body) == 0, body.st_dev == r.device,
+                  body.st_mode & S_IFMT == S_IFDIR, body.st_uid == 0, body.st_gid == 0 else { return nil }
+            name = url.lastPathComponent
+            device = r.device
+            root = r.rootID
+            contents = body.st_ino
+        }
+    }
+
+    // Used synchronously by one serial queue. Creating the list does not
+    // prompt: only the first item that passes preflight starts the worker.
+    final class Session {
+        let requests: [Request]
+        private let batch: Bool
+        private var handle: OpaquePointer?
+
+        init(_ requests: [Request], batch: Bool) {
+            self.requests = requests
+            self.batch = batch
+        }
+
+        func run(_ request: Request, tool: String, phase: (String) -> Void,
+                 event: @escaping (UnsafePointer<CChar>?) -> Void) throws -> Int32 {
+            guard let i = requests.firstIndex(of: request) else { throw Problem("应用已变化，请刷新列表。") }
+            if handle == nil {
+                guard let session = ac_admin_create(tool, batch) else { throw Problem("无法创建授权会话。") }
+                handle = session
+                for entry in requests {
+                    guard ac_admin_add(session, entry.name, entry.device, entry.root, entry.contents) else {
+                        throw RecoveryRequired("授权清单过长，请拆分批次。")
+                    }
+                }
+                phase("等待系统授权")
+            }
+            return ac_admin_run(handle, UInt32(i + 1), event)
+        }
+
+        func close() {
+            if let handle { ac_admin_close(handle); self.handle = nil }
+        }
+        deinit { close() }
+    }
+
     struct Output {
         var receipt: Receipt
         var stage: String?
@@ -62,20 +116,21 @@ enum Admin {
                 receipt.entries[Mark(inode: inode, size: size, seconds: sec, nanos: ns, blocks: blocks)] = saved
             case "T":
                 receipt.originalInTrash = String(line.dropFirst(2))
+            case "K": error = AlreadyCompressed()
             case "N": error = NoSavings()
             case "A": error = Replacement.AppManagementDenied()
+            case "F": error = RecoveryRequired(String(line.dropFirst(2)))
             case "E": error = Problem(String(line.dropFirst(2)))
             default: invalid = true
             }
         }
     }
 
-    static func compress(_ url: URL, scan: Scan, phase: @escaping (String) -> Void) throws -> Service.Outcome {
+    static func compress(_ url: URL, scan: Scan, session: Session?, phase: @escaping (String) -> Void) throws -> Service.Outcome {
         guard let tool, supported(url), trustedLocation(tool) else { throw Problem("未找到匹配的只读管理员工具。") }
         let path = url.path
         let r = scan.report
-        var original = stat()
-        guard lstat(path + "/Contents", &original) == 0, original.st_dev == r.device else {
+        guard let request = Request(url, r) else {
             throw Problem("无法确认原应用身份。")
         }
         try Service.preflightDeveloperID(path)
@@ -83,8 +138,8 @@ enum Admin {
         let log = Replacement.folder.appendingPathComponent(output.receipt.id.uuidString + ".plist")
         try FileManager.default.createDirectory(at: Replacement.folder, withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
-        phase("等待系统授权")
-        let rc = ac_authorize(tool, url.lastPathComponent, r.device, r.rootID, original.st_ino) { bytes in
+        let channel = session ?? Session([request], batch: false)
+        let rc = try channel.run(request, tool: tool, phase: phase) { bytes in
             guard let bytes, var line = String(validatingCString: bytes), line.last == "\n" else {
                 output.invalid = true
                 return
@@ -96,7 +151,7 @@ enum Admin {
                 var mark = ACReport()
                 mark.rootID = id
                 mark.device = r.device
-                mark.originalContents = original.st_ino
+                mark.originalContents = request.contents
                 mark.compressedContents = body
                 let journal = Replacement(source: path, backup: stage + "/" + url.lastPathComponent,
                                           originalID: r.rootID, report: mark)
@@ -107,11 +162,11 @@ enum Admin {
         let stage = output.stage
         let pending = stage.map { FileManager.default.fileExists(atPath: $0) } ?? false
         if !pending { try? FileManager.default.removeItem(at: log) }
-        if let error = output.error {
+        guard rc >= 0 else { throw AuthorizationStopped(timeout: rc == -2) }
+        if let error = output.error, rc == 1 && !output.invalid {
             if pending { throw RecoveryRequired(error.localizedDescription) }
             throw error
         }
-        guard rc >= 0 else { throw AuthorizationStopped(timeout: rc == -2) }
         var record = output.receipt
         guard !output.invalid, let backup = record.originalInTrash, !record.entries.isEmpty,
               let id = output.backupID, let body = record.contentsID else {
@@ -125,7 +180,7 @@ enum Admin {
         record.beforeBytes = r.allocated
         record.skipped = max(0, r.candidates - Int64(record.entries.count))
         let confirmed = matches(path, r.rootID) && matches(path + "/Contents", body)
-            && matches(backup, id) && matches(backup + "/Contents", original.st_ino)
+            && matches(backup, id) && matches(backup + "/Contents", request.contents)
         let warning = confirmed && rc == 1 ? nil : "已替换，请核对原件：" + backup
         return Service.Outcome(receipt: record, report: r, warning: warning)
     }

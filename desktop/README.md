@@ -61,10 +61,11 @@ dialog already configured for `sudo` (e.g. Touch ID). After checking eligibility
 **授权并压缩** uses a fresh `sudo -k` invocation on a private terminal.
 A terminal password prompt, cancellation or timeout stops the attempt. It
 does not change PAM or install a sudoers rule.
-The worker receives one app name and its volume, wrapper and Contents
-identities, not a file plan or arbitrary paths. It checks eligibility again,
-clones into a root-private directory on the same volume, and independently
-compresses and validates the clone. It only exchanges `Contents`.
+The worker starts with a fixed list of app names and their volume, wrapper
+and Contents identities, not file plans or arbitrary paths. After authorization
+the GUI can only advance through that list or close the session. For each app,
+the worker checks eligibility again, clones into a root-private directory on
+the same volume, and validates the compressed clone. It only exchanges `Contents`.
 
 macOS **Privacy & Security → App Management** is independent of administrator
 authentication. If macOS blocks the exchange, allow APFS Compact there,
@@ -94,9 +95,12 @@ estimate today's savings.
 
 Use ⌘/⇧ to select multiple rows, or filter and choose **全选**. **批量压缩…**
 shows the exact queue, exclusions and directory policies before one
-confirmation. Each administrator-owned app still requires its own authorization.
-Overlapping writable roots must be selected separately. Items are processed in
-order. An occupied app doesn't block independent items. Denied authorization,
+confirmation. The first eligible administrator-owned app triggers one
+authorization for the batch. The worker exits when finished or stopped.
+Multi-selection skips apps already marked **已压缩**, even if only some files
+are compressed. Select one app to retry it. Directories still process eligible
+uncompressed files. Overlapping writable roots must be selected separately.
+Items are processed in order. An occupied app doesn't block independent items. Denied authorization,
 an unresolved recovery or a partial write stops the queue. **当前项完成后停止**
 leaves completed items intact. **批量结果** shows per-item outcomes.
 
@@ -137,6 +141,12 @@ leaves completed items intact. **批量结果** shows per-item outcomes.
   some bookmarks or grants may need renewal. Ordinary replacement requires
   a user-owned bundle with a writable parent. macOS may ask for App Management
   access.
+- The encoder checks the 10% saving threshold in memory before creating
+  a per-file temporary clone or output file. It reuses the encoded bytes,
+  retaining at most 192 MiB of multi-block output per large-file stream
+  (at most two streams). Above that limit it finishes measuring and only
+  re-encodes if the result qualifies. Actual disk allocation, including
+  metadata, is checked again before publishing.
 - Only files in a private app copy are encoded concurrently. Large files
   share a smaller concurrency limit because they already encode multiple
   blocks in parallel. For user-owned apps, original signature verification

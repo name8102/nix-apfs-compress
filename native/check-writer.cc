@@ -60,6 +60,40 @@ static void exercise(size_t n, std::mt19937 &rng, bool random)
     assert(close(fd) == 0);
 }
 
+// Passing an invalid source for ordinary commits also verifies that only
+// an accepted result over the retention cap ever needs a second read.
+static void deferred(std::string_view bytes, bool accepted, bool replay = false)
+{
+    Session session;
+    Writer writer(-1, session, bytes.size());
+    writer.deferOutput(bytes.size() * 9 / 10, replay ? 4096 : 2 << 20);
+    writer.append(bytes);
+    assert(writer.finish(false) == accepted);
+    assert(session.written.empty());
+    if (!accepted) return;
+
+    char name[] = "/private/tmp/deferred-check.XXXXXX";
+    int fd = mkstemp(name);
+    assert(fd >= 0);
+    int src = -1;
+    if (replay) {
+        char source[] = "/private/tmp/deferred-input.XXXXXX";
+        src = mkstemp(source);
+        assert(src >= 0 && !unlink(source));
+        assert(write(src, bytes.data(), bytes.size()) == ssize_t(bytes.size()));
+    }
+    writer.commit(fd, src);
+    if (src >= 0) assert(!close(src));
+    struct stat st{};
+    assert(!fstat(fd, &st) && preserve(st) && session.logical == bytes.size());
+    assert(!close(fd));
+    fd = open(name, O_RDONLY);
+    assert(fd >= 0 && !unlink(name));
+    std::string actual(bytes.size(), 0);
+    assert(read(fd, actual.data(), actual.size()) == ssize_t(bytes.size()));
+    assert(actual == bytes && !close(fd));
+}
+
 static void interrupted()
 {
     Session session;
@@ -85,13 +119,23 @@ int main()
 {
     setenv("NIX_APFS_NAR", "1", 1);
     std::mt19937 rng(42);
+    std::string noise(1024 * 1024, 0);
+    for (auto &c : noise) c = static_cast<char>(rng());
+    const auto mixed = noise.substr(0, 160000) + std::string(noise.size(), 'z');
     for (unsigned width = 1; width <= 8; ++width) {
         setenv("NIX_APFS_NAR_WIDTH", std::to_string(width).c_str(), 1);
         interrupted();
+        deferred(std::string(256, 'z'), true);
+        deferred(std::string(8192, 'z'), true);
+        deferred(noise.substr(0, 5400) + std::string(8192, 'z'), true);
+        deferred(mixed, true);
+        deferred(mixed, true, true);
+        deferred(noise, false);
+        deferred(noise.substr(0, 256), false);
         for (size_t batch : {1, 2})
             for (int delta : {-1, 0, 1})
                 for (bool random : {false, true})
                     exercise(width * batch * 65536 + delta, rng, random);
-        std::printf("width=%u passed 12 round trips\n", width);
+        std::printf("width=%u passed streaming and deferred checks\n", width);
     }
 }

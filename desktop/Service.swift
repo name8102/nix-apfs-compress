@@ -266,7 +266,7 @@ enum Service {
         return nil
     }
 
-    static func compressApp(_ source: String, cached: Scan?, exportTo: URL? = nil,
+    static func compressApp(_ source: String, cached: Scan?, exportTo: URL? = nil, batch: Admin.Session? = nil,
                             progress: @escaping ACProgress = { _, _ in true },
                             phase: @escaping (String) -> Void = { _ in },
                             recycle: (URL) throws -> URL? = Replacement.trash) throws -> Outcome {
@@ -285,31 +285,33 @@ enum Service {
             if let reason = replacementRestriction(url, owner: original.st_uid) { throw Problem(reason) }
         }
         let prepared: Scan
-        if let cached, cached.plan != nil { prepared = cached }
+        if let cached, cached.plan != nil, batch == nil { prepared = cached }
         else {
             phase("检查文件")
             prepared = try scan(source, policy: Policy(), progress: progress)
         }
         guard prepared.report.rootID == original.st_ino, prepared.report.device == original.st_dev,
               prepared.report.bundle, prepared.report.errors == 0 else { throw Problem("应用已变化或有文件无法读取。") }
+        if batch != nil && prepared.report.compressed > 0 { throw AlreadyCompressed() }
         guard prepared.report.candidates > 0 else { throw NoSavings() }
         if exportTo == nil {
             phase("检查应用占用")
             try requireIdle(source, scan: prepared)
-            if original.st_uid == 0 { return try Admin.compress(url, scan: prepared, phase: phase) }
+            if original.st_uid == 0 { return try Admin.compress(url, scan: prepared, session: batch, phase: phase) }
         }
         return try apply(source, scan: prepared, destination: exportTo.map(Destination.export) ?? .replaceApp,
                          progress: progress, phase: phase, recycle: recycle)
     }
 
-    static func compress(_ item: Target, exportTo: URL? = nil, progress: @escaping ACProgress = { _, _ in true },
+    static func compress(_ item: Target, exportTo: URL? = nil, batch: Admin.Session? = nil,
+                         progress: @escaping ACProgress = { _, _ in true },
                          phase: @escaping (String) -> Void = { _ in }) throws -> Outcome {
         if item.app {
             var st = stat()
             if exportTo == nil && (lstat(item.path, &st) != 0 || (st.st_uid == 0) != item.needsAdministrator) {
                 throw Problem("应用属主已变更，请刷新列表。")
             }
-            return try compressApp(item.path, cached: item.scan, exportTo: exportTo, progress: progress, phase: phase)
+            return try compressApp(item.path, cached: item.scan, exportTo: exportTo, batch: batch, progress: progress, phase: phase)
         }
         phase("检查文件")
         let plan = try scan(item.path, policy: item.policy, progress: progress)

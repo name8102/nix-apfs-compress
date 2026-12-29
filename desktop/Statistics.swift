@@ -145,6 +145,9 @@ struct Confirmation: View {
             Label(many ? "压缩 \(work.count) 项" : "压缩 " + (work.first?.name ?? ""),
                   systemImage: "arrow.down.to.line").font(.title2.bold()).lineLimit(2)
             if many {
+                if work.count < batch.selected.count {
+                    Text("跳过 \(batch.selected.count - work.count) 项").foregroundStyle(.secondary)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 9) {
                         ForEach(batch.selected) { item in
@@ -154,8 +157,8 @@ struct Confirmation: View {
                                     Text(item.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                 }
                                 Spacer()
-                                if let why = item.restriction {
-                                    Text("跳过").foregroundStyle(.secondary).help(why)
+                                if let why = batch.skipReason(item) {
+                                    Text("跳过 · " + why).font(.callout).foregroundStyle(.secondary).lineLimit(1).help(why)
                                 } else {
                                     Text(action(item)).font(.callout)
                                 }
@@ -168,7 +171,7 @@ struct Confirmation: View {
                 if !item.app { Text(action(item)).foregroundStyle(.secondary) }
             }
             if batch.admins > 0 {
-                Label(many ? "\(batch.admins) 个应用需分别授权" : "本次需管理员授权", systemImage: "touchid")
+                Label(many ? "\(batch.admins) 个应用，一次授权" : "本次需管理员授权", systemImage: "touchid")
                     .foregroundStyle(.secondary)
             }
             if apps > 0 { Text("请退出应用和更新器。校验后原位替换，原件移入废纸篓。") }

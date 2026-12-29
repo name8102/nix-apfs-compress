@@ -234,7 +234,7 @@ void walk(const char *path, Mode mode, ACPlan *prepare, const ACPlan *plan, int 
     Index index("");
     Workspace workspace(root.fd);
     Job job{mode == Mode::apply, false, true, false, root.fd, INT64_MAX, 0, 10,
-            st.st_dev, index, workspace, true};
+            st.st_dev, index, workspace, true, true};
     struct statfs fs{};
     check(::fstatfs(root.fd, &fs), "statfs");
     Walk worker{mode, r, progress, marker, job, plan, prepare,
