@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export MACOSX_DEPLOYMENT_TARGET=14.0
+MACOSX_DEPLOYMENT_TARGET=$(/usr/bin/plutil -extract LSMinimumSystemVersion raw desktop/Info.plist)
+export MACOSX_DEPLOYMENT_TARGET
 pin="${XDG_CONFIG_HOME:-$HOME/.config}/apfs-compact/macos-signing.sha1"
 identity=-
 if [[ "${1:-}" != test && ( -e "$pin" || -L "$pin" ) ]]; then
@@ -30,7 +31,9 @@ mkdir -p "$out/once"
 /usr/bin/clang++ "${flags[@]}" -c desktop/AdminLaunch.cc -o "$out/AdminLaunch.o"
 /usr/bin/clang++ "${flags[@]}" -c desktop/Engine.cc -o "$out/Engine.o"
 /usr/bin/clang++ "${flags[@]}" -fobjc-arc -c desktop/Activity.mm -o "$out/Activity.o"
-swift=(-swift-version 5 -O -import-objc-header desktop/Engine.h desktop/Service.swift desktop/Signature.swift desktop/Batch.swift desktop/Discovery.swift desktop/Replacement.swift desktop/Admin.swift
+# Unlike clang, swiftc otherwise picks the host OS even with the environment variable set.
+swift=(-target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -swift-version 5 -O -import-objc-header desktop/Engine.h
+       desktop/Service.swift desktop/Signature.swift desktop/Batch.swift desktop/Discovery.swift desktop/Replacement.swift desktop/Admin.swift
        desktop/Browser.swift desktop/Statistics.swift desktop/App.swift
        "$out/Engine.o" "$out/Activity.o" "$out/AdminLaunch.o" -lc++ -lcompression -lz -lsqlite3 -framework CoreServices)
 if [[ "${1:-}" == test ]]; then
@@ -46,6 +49,7 @@ fi
 sign "$once" io.github.name8102.APFSCompact.once
 app="$out/APFS Compact.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 /usr/bin/swiftc "${swift[@]}" -o "$app/Contents/MacOS/APFSCompact"
 info="$app/Contents/Info.plist"
 cp desktop/Info.plist "$info"
